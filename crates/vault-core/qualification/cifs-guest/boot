@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+d=$(mktemp -d)
+kernel=$(ls /boot/vmlinuz-* | head -1)
+v=${kernel##*vmlinuz-}
+mkdir -p "$d"/bin "$d"/mods "$d"/proc "$d"/sys "$d"/dev "$d"/local "$d"/a "$d"/b "$d"/etc
+cp /bin/busybox "$d/bin/"
+# Install applet links inside the guest, separately from its host.
+for a in $(busybox --list); do [ "$a" = busybox ] || ln -s busybox "$d/bin/$a"; done
+cp /vault "$d/bin/vault"
+cp --remove-destination /usr/bin/flock "$d/bin/flock"
+for exe in /vault /usr/bin/flock; do
+  for lib in $(ldd "$exe" | awk '/=> \//{print $3} /ld-linux/{print $1}'); do mkdir -p "$d$(dirname "$lib")"; cp -L "$lib" "$d$lib"; done
+done
+touch "$d/load"
+for module in virtio_pci virtio_net cifs nls_utf8 sha256_generic md4 md5 hmac cmac aes_generic aesni_intel ctr ecb cbc ghash_generic seqiv sha512_generic ccm gcm; do
+ modprobe -S "$v" --show-depends "$module" 2>/dev/null | awk '$1=="insmod"{print $2}' | while read -r m; do
+    name=$(basename "$m" | cut -d. -f1)
+    if [ ! -f "$d/mods/$name.ko" ]; then
+      case "$m" in *.xz) busybox xz -dc "$m" >"$d/mods/$name.ko";; *.zst) zstd -dc "$m" >"$d/mods/$name.ko";; *) cp "$m" "$d/mods/$name.ko";; esac
+      echo "insmod /mods/$name.ko" >> "$d/load"
+    fi
+ done
+done
+cp /probe/init "$d/init"; chmod +x "$d/init"
+cp /probe/test "$d/test"
+chmod 755 "$d" "$d/bin/vault"
+chmod 644 "$d/test"
+printf 'root:x:0:0:root:/:/bin/sh\nfixture:x:1000:1000:fixture:/local:/bin/sh\n' >"$d/etc/passwd"
+printf 'root:x:0:\nfixture:x:1000:\n' >"$d/etc/group"
+(cd "$d" && find . | cpio -o -H newc --quiet | busybox gzip -1) >/tmp/initrd
+exec qemu-system-x86_64 -accel tcg -cpu max -smp 2 -m 768 -kernel "$kernel" -initrd /tmp/initrd -append 'console=ttyS0 quiet rdinit=/init panic=-1' -nographic -no-reboot -netdev user,id=n -device virtio-net-pci,netdev=n

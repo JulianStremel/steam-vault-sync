@@ -19,6 +19,7 @@ dist-ssr
 
 # Tauri
 src-tauri/target
+/crates/vault-core/target/
 src-tauri/gen/schemas
 # Note: Cargo.lock IS committed for binary crates (reproducible builds)
 

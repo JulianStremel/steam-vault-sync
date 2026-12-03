@@ -1,0 +1,17 @@
+#!/bin/sh
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs -o mode=1777 tmp /local
+sh /load
+ip link set lo up
+ip link set eth0 up
+ip addr add 10.0.2.15/24 dev eth0
+ip route add default via 10.0.2.2
+ok=true
+for m in /a /b; do
+ mount -t cifs //10.0.2.2/fixture "$m" -o username=guest,password=,ip=10.0.2.2,vers=3.1.1,nosharesock,uid=1000,gid=1000,cache=strict,actimeo=0 || ok=false
+done
+if $ok && su fixture -s /bin/sh -c 'sh /test'; then echo UV_GUEST_PASS; else echo UV_GUEST_FAIL; dmesg | tail -25; fi
+poweroff -f

@@ -1,0 +1,52 @@
+set -eu
+cd /local
+test "$(id -u)" = 1000
+id=$(cat /proc/sys/kernel/random/uuid)
+a=/a/$id
+b=/b/$id
+mkdir -p /local/work/data /local/out /local/cache
+echo 'data from guest' >/local/work/data/x
+dd if=/dev/urandom of=/local/work/data/blob bs=1048576 count=2 2>/dev/null
+measure() {
+    net=/sys/class/net/eth0/statistics
+    rx=$(cat "$net/rx_bytes")
+    tx=$(cat "$net/tx_bytes")
+    vault "$@"
+    echo "guest interface $1 RX=$(( $(cat "$net/rx_bytes") - rx )) TX=$(( $(cat "$net/tx_bytes") - tx ))"
+}
+vault init-indexed "$a"
+vault workspace-add "$a" w /local/work 1
+vault project-add "$a" w p inherit data
+vault bind "$a" /local/work p /local/client
+vault sync /local/client >/local/report
+old=$(sed -n 's/^.*"revision":"\([0-9a-f]*\)".*$/\1/p' /local/report)
+test -n "$old"
+vault verify "$b" "$old"
+measure index-refresh "$b" 1 /local/cache
+measure index-refresh "$b" 1 /local/cache
+exec 8<>"$a/writer.lock"
+flock -xn 8
+if vault archive "$b" /local/work p data >/local/locked 2>&1; then echo lock_failure; exit 1; fi
+cat /local/locked
+flock -u 8
+echo changed >/local/work/data/x
+vault archive "$b" /local/work p data >/local/new
+measure index-refresh "$a" 1 /local/cache
+vault verify "$a" "$(cat /local/new)"
+dest=$(vault restore "$b" "$old" /local/out)
+test "$(cat "$dest/data/x")" = 'data from guest'
+cmp "$dest/data/blob" /local/work/data/blob
+measure scrub "$a" 1
+dd if=/dev/zero of="$a/qualification-reserve" bs=1048576 count=1 2>/dev/null
+dd if=/dev/urandom of=/local/work/data/large bs=1048576 count=16 2>/dev/null
+large_hash=$(sha256sum /local/work/data/large | cut -d' ' -f1)
+if vault sync /local/client >/local/full.out 2>/local/full.err; then exit 1; fi
+cat /local/full.err
+grep -i 'no space left on device' /local/full.err
+vault verify "$b" "$old"
+vault verify "$b" "$(cat /local/new)"
+mv /local/work/data/large /local/retained-large
+test "$large_hash" = "$(sha256sum /local/retained-large | cut -d' ' -f1)"
+truncate -s 0 "$a/qualification-reserve"
+vault recover /local/client
+vault sync /local/client
