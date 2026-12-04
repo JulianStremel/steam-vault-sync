@@ -33,6 +33,15 @@ impl Cancellation {
     }
 }
 
+/// Bind the caller's cancellation token around a scoped worker's work.
+pub(crate) fn inherit<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let token = ACTIVE.with(|active| active.borrow().clone());
+    move || match token {
+        Some(token) => token.scope(work),
+        None => work(),
+    }
+}
+
 pub(crate) fn checkpoint() -> io::Result<()> {
     let cancelled = ACTIVE.with(|active| {
         active

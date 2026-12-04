@@ -108,7 +108,6 @@ pub(crate) fn open_pack_metadata(path: &Path) -> io::Result<File> {
     };
     #[cfg(not(windows))]
     let file = File::open(path)?;
-    pack_access(PackAccess::Metadata);
     Ok(file)
 }
 
