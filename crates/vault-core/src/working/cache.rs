@@ -46,10 +46,12 @@ pub(super) fn generation(dir: &Path) -> io::Result<String> {
 struct CachedPack {
     identity: String,
     stamp: Stamp,
-    records: Index,
+    records: std::collections::HashMap<String, format::Location>,
 }
 
 pub(super) fn load(state: &Path, dir: &Path, profile: Profile) -> io::Result<(Index, String)> {
+    // On tmpfs, same-sized edits within a clock tick can leave ctime unchanged.
+    let reuse = rustix::fs::fstatfs(File::open(dir)?)?.f_type as u32 != 0x01021994;
     let before = stamps(dir)?;
     let gen = blake3::hash(&serde_json::to_vec(&before)?)
         .to_hex()
@@ -58,6 +60,10 @@ pub(super) fn load(state: &Path, dir: &Path, profile: Profile) -> io::Result<(In
     directory(&cache_dir)?;
     let mut index = Index::new();
     for (path, stamp) in before {
+        if !reuse {
+            format::scan_records(&path, &mut index, Some(profile), true)?;
+            continue;
+        }
         let key = blake3::hash(&serde_json::to_vec(&(
             &path,
             &stamp,
@@ -73,14 +79,17 @@ pub(super) fn load(state: &Path, dir: &Path, profile: Profile) -> io::Result<(In
                 let saved = CachedPack {
                     identity: key.to_string(),
                     stamp,
-                    records,
+                    records: records.into_iter()
+                        .map(|(id, location)| (id.to_hex().to_string(), location))
+                        .collect(),
                 };
                 write_checked(&cache, &saved)?;
                 saved.records
             }
         };
         for (id, location) in records {
-            if index.insert(id, location).is_some() {
+            validate_id(&id)?;
+            if index.insert(format::chunk_id(&id)?, location).is_some() {
                 return Err(invalid("duplicate physical chunk in domain"));
             }
         }

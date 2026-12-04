@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Steam Vault Sync",
+  "productName": "Universal Vault",
   "version": "0.3.0",
   "identifier": "com.lrsanchez.steamvaultsync",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Steam Vault Sync",
+        "title": "Universal Vault",
         "width": 1200,
         "height": 720,
         "minWidth": 960,

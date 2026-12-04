@@ -3,10 +3,24 @@ mod catalog;
 mod fault;
 mod format;
 mod ownership;
+pub use ownership::{ProjectRegistration, RepositoryCatalog, WorkspaceRegistration};
+pub mod cancellation;
+mod pack_set;
 mod profiles;
-#[cfg(target_os = "linux")]
+pub mod progress;
+mod snapshots;
+pub use snapshots::{NamedSnapshot, SnapshotPage};
+mod revisions;
+pub use revisions::{
+    ChangeKind, LogicalSnapshotIdentity, RevisionChange, RevisionDiff, RevisionInfo,
+};
+#[cfg(test)]
+mod tests;
+#[cfg(any(target_os = "linux", windows))]
 pub mod working;
+use pack_set::PackSet;
 use profiles::Profile;
+use progress::Stage;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -15,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::{Builder, NamedTempFile};
 
-use format::{Entry, Index, Manifest, Pack, CHUNK_SIZE, MANIFEST_LIMIT, VERSION};
+use format::{ChunkDigest, Entry, Index, Manifest, Pack, CHUNK_SIZE, MANIFEST_LIMIT, VERSION};
 
 const MARKER: &[u8] = b"{\"format\":\"universal-vault-prototype\",\"version\":1}\n";
 
@@ -58,6 +72,7 @@ impl Vault {
     fn initialize(root: &Path, strict: bool, indexed: bool) -> io::Result<Self> {
         fs::create_dir(root)?;
         let root = directory(root)?;
+        observe_vault_transport(&root);
         for name in ["packs", "manifests", "staging"] {
             fs::create_dir(root.join(name))?;
         }
@@ -91,7 +106,16 @@ impl Vault {
     }
 
     pub fn open(root: &Path) -> io::Result<Self> {
+        progress::measure(Stage::VaultMetadata, 0, || {
+            #[cfg(windows)]
+            observe_vault_transport(root);
+            Self::open_repository(root)
+        })
+    }
+
+    fn open_repository(root: &Path) -> io::Result<Self> {
         let root = directory(root)?;
+        observe_vault_transport(&root);
         let marker = root.join("vault.json");
         regular_file(&marker)?;
         let mut contents = Vec::new();
@@ -126,6 +150,8 @@ impl Vault {
     /// The result is a content-addressed revision. Repeating an unchanged
     /// archive produces the same revision ID.
     pub fn archive(&self, workspace: &Path, project: &str, paths: &[String]) -> io::Result<String> {
+        cancellation::checkpoint()?;
+        observe_vault_transport(&self.root);
         validate_project(project)?;
         let workspace = directory(workspace)?;
         disjoint(&workspace, &self.root)?;
@@ -150,11 +176,11 @@ impl Vault {
         };
         let mut archive = Archive {
             index: &index,
-            pack: Pack::new(&self.root.join("staging"), profile)?,
+            pack: PackSet::new(self, profile, expected.as_deref(), index.len())?,
             entries: BTreeMap::new(),
             indexed: self.indexed,
             checked: HashSet::new(),
-            new_chunks: HashSet::new(),
+            budget: InventoryBudget::default(),
         };
         let mut selected = BTreeSet::new();
         for path in paths {
@@ -171,7 +197,9 @@ impl Vault {
                 }
             }
         }
-        for relative in paths {
+        let mut roots: Vec<_> = paths.iter().collect();
+        roots.sort_unstable();
+        for relative in roots {
             let mut source = workspace.clone();
             for component in relative.split('/') {
                 source.push(component);
@@ -187,41 +215,54 @@ impl Vault {
             entries: archive.entries,
         };
         validate_manifest(&manifest)?;
-        let bytes = serde_json::to_vec(&manifest)?;
-        if bytes.len() as u64 > MANIFEST_LIMIT {
-            return Err(invalid("manifest exceeds prototype limit"));
-        }
+        let bytes = manifest_bytes(&manifest)?;
         let revision = blake3::hash(&bytes).to_hex().to_string();
         let target = self.manifest_path(&revision)?;
-        match fs::symlink_metadata(&target) {
+        let already_published = match fs::symlink_metadata(&target) {
             Ok(_) => {
                 if self.indexed {
                     self.manifest(&revision)?;
-                    references(&manifest.entries, &index)?;
-                    catalog::current(&self.root, expected.as_deref().unwrap())?;
+                    if references(&manifest.entries, &index).is_ok() {
+                        catalog::current(&self.root, expected.as_deref().unwrap())?;
+                        return Ok(revision);
+                    }
+                    // The source reproduced the exact historical manifest.
+                    // Publish any missing index references from this source,
+                    // leaving the validated immutable manifest in place.
+                    true
                 } else {
                     self.verify(&revision)?;
+                    return Ok(revision);
                 }
-                return Ok(revision);
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
-        }
-        self.publish_pack(archive.pack, profile, expected.as_deref())?;
+        };
+        archive.pack.finish()?;
         if self.indexed {
+            drop(index);
             references(&manifest.entries, &self.index(profile)?)?;
         }
+        if already_published {
+            return Ok(revision);
+        }
+        #[cfg(test)]
+        fault::at("manifest-publish")?;
         publish_bytes(&target, &bytes, &self.root.join("staging"))?;
+        #[cfg(test)]
+        fault::at("manifest-visible")?;
         Ok(revision)
     }
 
     /// Check the revision ID, paths, chunk hashes and decoded file lengths.
     pub fn verify(&self, revision: &str) -> io::Result<()> {
+        observe_vault_transport(&self.root);
         let manifest = self.manifest(revision)?;
         let index = self.index(self.revision_profile(&manifest)?)?;
+        let mut reader = format::PackReader::default();
         for entry in manifest.entries.values() {
             if let Entry::File { size, chunks } = entry {
-                decode_file(&index, *size, chunks, io::sink())?;
+                decode_file_with(&index, *size, chunks, io::sink(), &mut reader, false)?;
             }
         }
         Ok(())
@@ -230,13 +271,21 @@ impl Vault {
     /// Restore into a newly generated directory under the given parent.
     /// Returns its path only after all files have been verified and written.
     pub fn restore(&self, revision: &str, parent: &Path) -> io::Result<PathBuf> {
+        cancellation::checkpoint()?;
+        observe_vault_transport(&self.root);
         let parent = directory(parent)?;
         disjoint(&self.root, &parent)?;
         let manifest = self.manifest(revision)?;
         let index = self.index(self.revision_profile(&manifest)?)?;
-        let output = Builder::new().prefix("vault-restore-").tempdir_in(parent)?;
+        #[cfg(any(target_os = "linux", windows))]
+        const RESTORE_PREFIX: &str = "~uv-restore-";
+        #[cfg(not(any(target_os = "linux", windows)))]
+        const RESTORE_PREFIX: &str = "vault-restore-";
+        let output = Builder::new().prefix(RESTORE_PREFIX).tempdir_in(&parent)?;
         let mut directories = BTreeSet::new();
+        let mut reader = format::PackReader::default();
         for (relative, entry) in manifest.entries {
+            cancellation::checkpoint()?;
             let target = output.path().join(relative);
             let directory = match entry {
                 Entry::Directory => target.as_path(),
@@ -244,7 +293,7 @@ impl Vault {
                     .parent()
                     .ok_or_else(|| invalid("missing output parent"))?,
             };
-            fs::create_dir_all(directory)?;
+            progress::measure(Stage::LocalMetadata, 0, || fs::create_dir_all(directory))?;
             for ancestor in directory
                 .ancestors()
                 .take_while(|path| *path != output.path())
@@ -252,19 +301,41 @@ impl Vault {
                 directories.insert(ancestor.to_path_buf());
             }
             if let Entry::File { size, chunks } = entry {
-                let mut file = File::create_new(&target)?;
-                decode_file(&index, size, &chunks, &mut file)?;
-                file.sync_all()?;
+                let mut file =
+                    progress::measure(Stage::LocalMetadata, 0, || File::create_new(&target))?;
+                decode_file_with(&index, size, &chunks, &mut file, &mut reader, true)?;
+                progress::measure(Stage::LocalFlush, 0, || file.sync_all())?;
+                #[cfg(test)]
+                fault::at("restore-file-staged")?;
             }
         }
         for directory in directories.iter().rev() {
-            sync_directory(directory)?;
+            cancellation::checkpoint()?;
+            progress::measure(Stage::LocalFlush, 0, || sync_directory(directory))?;
         }
-        sync_directory(output.path())?;
+        progress::measure(Stage::LocalFlush, 0, || sync_directory(output.path()))?;
+        cancellation::checkpoint()?;
+        #[cfg(test)]
+        fault::at("restore-before-publish")?;
+        #[cfg(any(target_os = "linux", windows))]
+        let target = {
+            let suffix = output
+                .path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix(RESTORE_PREFIX))
+                .ok_or_else(|| invalid("invalid restore staging directory"))?;
+            let target = parent.join(format!("vault-restore-{suffix}"));
+            progress::measure(Stage::LocalMetadata, 0, || {
+                publish_new_directory(output.path(), &target)
+            })?;
+            let mut output = output;
+            output.disable_cleanup(true);
+            target
+        };
+        #[cfg(not(any(target_os = "linux", windows)))]
         let target = output.keep();
-        if let Some(parent) = target.parent() {
-            sync_directory(parent)?;
-        }
+        progress::measure(Stage::LocalFlush, 0, || sync_directory(&parent))?;
         Ok(target)
     }
 
@@ -298,36 +369,13 @@ impl Vault {
         }
     }
 
-    fn publish_pack(
-        &self,
-        pack: Pack,
-        profile: Option<Profile>,
-        expected: Option<&str>,
-    ) -> io::Result<()> {
-        let dir = self.packs(profile)?;
-        if self.indexed {
-            let expected = expected.ok_or_else(|| invalid("missing index generation"))?;
-            catalog::current(&self.root, expected)?;
-            if let Some(published) = pack.publish_indexed(&dir)? {
-                catalog::commit(
-                    self,
-                    profile.ok_or_else(|| invalid("missing profile"))?,
-                    published,
-                    expected,
-                )?;
-            }
-            Ok(())
-        } else {
-            pack.publish(&dir)
-        }
-    }
-
     pub fn index_report(
         &self,
         level: i32,
         cache: Option<&Path>,
         scrub: bool,
     ) -> io::Result<String> {
+        observe_vault_transport(&self.root);
         if !self.indexed {
             return Err(invalid("index report requires format 3"));
         }
@@ -372,44 +420,129 @@ impl Vault {
 
     fn manifest(&self, revision: &str) -> io::Result<Manifest> {
         let path = self.manifest_path(revision)?;
-        regular_file(&path)?;
         let mut bytes = Vec::new();
-        File::open(path)?
-            .take(MANIFEST_LIMIT + 1)
-            .read_to_end(&mut bytes)?;
+        progress::measure(Stage::VaultMetadata, 0, || {
+            regular_file(&path)?;
+            File::open(path)?
+                .take(MANIFEST_LIMIT + 1)
+                .read_to_end(&mut bytes)
+        })?;
         if bytes.len() as u64 > MANIFEST_LIMIT || blake3::hash(&bytes).to_hex().as_str() != revision
         {
             return Err(invalid("manifest integrity check failed"));
         }
         let manifest = serde_json::from_slice(&bytes)?;
         validate_manifest(&manifest)?;
-        if serde_json::to_vec(&manifest)? != bytes {
+        let mut canonical = CanonicalComparison(&bytes);
+        if serde_json::to_writer(&mut canonical, &manifest).is_err() || !canonical.0.is_empty() {
             return Err(invalid("noncanonical or duplicate manifest fields"));
         }
         Ok(manifest)
     }
 }
 
+struct CanonicalComparison<'a>(&'a [u8]);
+
+impl Write for CanonicalComparison<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .strip_prefix(data)
+            .ok_or_else(|| invalid("noncanonical manifest"))?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Archive<'a> {
     index: &'a Index,
-    pack: Pack,
+    pack: PackSet,
     entries: BTreeMap<String, Entry>,
     indexed: bool,
-    checked: HashSet<String>,
-    new_chunks: HashSet<String>,
+    checked: HashSet<blake3::Hash>,
+    budget: InventoryBudget,
+}
+
+// A lower bound on eventual JSON size. Reject an oversized inventory before
+// allocating its chunk IDs. Canonical serialization still checks the exact size.
+#[derive(Default)]
+struct InventoryBudget(u64);
+
+impl InventoryBudget {
+    fn add(&mut self, path: &str, file_size: u64) -> io::Result<()> {
+        self.0 += path.len() as u64 + 20 + 67 * file_size.div_ceil(CHUNK_SIZE as u64);
+        if self.0 > MANIFEST_LIMIT {
+            return Err(invalid("inventory exceeds manifest capacity"));
+        }
+        Ok(())
+    }
+}
+
+struct BoundedWriter<W> {
+    inner: W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for BoundedWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() as u64 > self.remaining {
+            return Err(invalid("serialized metadata exceeds capacity"));
+        }
+        let written = self.inner.write(data)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn manifest_bytes(manifest: &Manifest) -> io::Result<Vec<u8>> {
+    let mut buffer = BoundedWriter {
+        inner: Vec::new(),
+        remaining: MANIFEST_LIMIT,
+    };
+    serde_json::to_writer(&mut buffer, manifest)?;
+    Ok(buffer.inner)
+}
+
+// Pack membership must be reproducible when retrying an unchanged source.
+// Directory enumeration order is a filesystem detail, not a transaction input.
+fn sorted_children(path: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+    progress::measure(Stage::LocalMetadata, 0, || collect_sorted_children(path))
+}
+
+fn collect_sorted_children(path: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+    let mut names = Vec::new();
+    let mut name_bytes = 0u64;
+    for entry in fs::read_dir(path)? {
+        let name = entry?.file_name();
+        name_bytes += name.len() as u64 + 20;
+        if name_bytes > MANIFEST_LIMIT {
+            return Err(invalid("directory entries exceed inventory capacity"));
+        }
+        names.push(name);
+    }
+    names.sort_unstable();
+    Ok(names)
 }
 
 impl Archive<'_> {
     fn scan(&mut self, source: &Path, relative: String) -> io::Result<()> {
+        cancellation::checkpoint()?;
         validate_path(&relative)?;
-        let before = safe_metadata(source)?;
+        let before = progress::measure(Stage::LocalMetadata, 0, || safe_metadata(source))?;
+        self.budget
+            .add(&relative, if before.is_file() { before.len() } else { 0 })?;
         let entry = if before.is_dir() {
-            for child in fs::read_dir(source)? {
-                let child = child?;
-                let name = child.file_name();
+            for name in sorted_children(source)? {
                 let name = name.to_str().ok_or_else(|| invalid("non-UTF-8 path"))?;
                 validate_component(name)?;
-                self.scan(&child.path(), format!("{relative}/{name}"))?;
+                self.scan(&source.join(name), format!("{relative}/{name}"))?;
             }
             Entry::Directory
         } else if before.is_file() {
@@ -417,7 +550,7 @@ impl Archive<'_> {
         } else {
             return Err(invalid("only ordinary files and directories are supported"));
         };
-        let after = safe_metadata(source)?;
+        let after = progress::measure(Stage::LocalMetadata, 0, || safe_metadata(source))?;
         if before.len() != after.len() || before.modified()? != after.modified()? {
             return Err(invalid(format!(
                 "source changed during archive: {relative}"
@@ -430,24 +563,24 @@ impl Archive<'_> {
     }
 
     fn archive_file(&mut self, source: &Path, size: u64) -> io::Result<Entry> {
-        let mut file = File::open(source)?;
+        let mut file = progress::measure(Stage::LocalMetadata, 0, || open_archive_source(source))?;
         let mut remaining = size;
         let mut chunks = Vec::new();
         let mut buffer = vec![0; remaining.min(CHUNK_SIZE as u64) as usize];
         while remaining != 0 {
+            cancellation::checkpoint()?;
             let length = remaining.min(CHUNK_SIZE as u64) as usize;
             let raw = &mut buffer[..length];
-            file.read_exact(raw)?;
-            let hash = blake3::hash(raw);
-            let id = hash.to_hex().to_string();
-            if let Some(location) = self.index.get(&id) {
-                if !self.indexed && self.checked.insert(id.clone()) {
-                    format::read_chunk(&id, location)?;
+            progress::measure(Stage::LocalRead, length as u64, || file.read_exact(raw))?;
+            let hash = progress::hash(raw);
+            if let Some(location) = self.index.get(&hash) {
+                if !self.indexed && self.checked.insert(hash) {
+                    format::read_chunk(&hash, location)?;
                 }
-            } else if self.new_chunks.insert(id.clone()) {
+            } else {
                 self.pack.append(hash, raw)?;
             }
-            chunks.push(id);
+            chunks.push(hash.into());
             remaining -= length as u64;
         }
         if file.read(&mut [0])? != 0 {
@@ -457,14 +590,31 @@ impl Archive<'_> {
     }
 }
 
+fn open_archive_source(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Permit readers, but reject existing writers and prevent writes or
+        // replacement while this file is being streamed into the archive.
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    options.open(path)
+}
+
 fn references(entries: &BTreeMap<String, Entry>, index: &Index) -> io::Result<()> {
     for entry in entries.values() {
         if let Entry::File { size, chunks } = entry {
             let mut left = *size;
             for id in chunks {
                 let n = left.min(CHUNK_SIZE as u64);
-                if n == 0 || index.get(id).map(|l| u64::from(l.raw)) != Some(n) {
-                    return Err(invalid(format!("invalid physical reference {id}")));
+                if n == 0 || index.get(&id.hash()).map(|l| u64::from(l.raw)) != Some(n) {
+                    return Err(invalid(format!(
+                        "invalid physical reference {}",
+                        id.hash().to_hex()
+                    )));
                 }
                 left -= n;
             }
@@ -476,23 +626,31 @@ fn references(entries: &BTreeMap<String, Entry>, index: &Index) -> io::Result<()
     Ok(())
 }
 
-fn decode_file(
+fn decode_file_with(
     index: &Index,
     size: u64,
-    chunks: &[String],
+    chunks: &[ChunkDigest],
     mut output: impl Write,
+    reader: &mut format::PackReader,
+    local_write: bool,
 ) -> io::Result<()> {
     let mut remaining = size;
     for id in chunks {
+        cancellation::checkpoint()?;
+        let hash = id.hash();
         let location = index
-            .get(id)
-            .ok_or_else(|| invalid(format!("missing chunk: {id}")))?;
-        let bytes = format::read_chunk(id, location)?;
+            .get(&hash)
+            .ok_or_else(|| invalid(format!("missing chunk: {}", hash.to_hex())))?;
+        let bytes = reader.read(&hash, location)?;
         let expected = remaining.min(CHUNK_SIZE as u64);
         if expected == 0 || bytes.len() as u64 != expected {
             return Err(invalid("chunk length disagrees with manifest"));
         }
-        output.write_all(&bytes)?;
+        if local_write {
+            progress::measure(Stage::LocalWrite, expected, || output.write_all(&bytes))?;
+        } else {
+            output.write_all(&bytes)?;
+        }
         remaining -= expected;
     }
     if remaining != 0 {
@@ -512,9 +670,6 @@ fn validate_manifest(manifest: &Manifest) -> io::Result<()> {
         if let Entry::File { size, chunks } = entry {
             if size.div_ceil(CHUNK_SIZE as u64) != chunks.len() as u64 {
                 return Err(invalid("invalid manifest chunk count"));
-            }
-            for id in chunks {
-                validate_id(id)?;
             }
         }
         // Include implicit parents so "A/x" and "a/y" collide as well.
@@ -605,6 +760,21 @@ fn validate_id(id: &str) -> io::Result<()> {
 }
 
 fn safe_metadata(path: &Path) -> io::Result<Metadata> {
+    #[cfg(windows)]
+    let metadata = if is_unc(path) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?
+            .metadata()?
+    } else {
+        fs::symlink_metadata(path)?
+    };
+    #[cfg(not(windows))]
     let metadata = fs::symlink_metadata(path)?;
     if metadata.is_symlink() {
         return Err(invalid(format!(
@@ -626,6 +796,60 @@ fn safe_metadata(path: &Path) -> io::Result<Metadata> {
     Ok(metadata)
 }
 
+#[cfg(windows)]
+fn is_unc(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    )
+}
+
+fn observe_vault_transport(path: &Path) {
+    if !progress::enabled() {
+        return;
+    }
+    #[cfg(windows)]
+    let transport = {
+        use std::path::{Component, Prefix};
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) => "unc",
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    let drive = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+                    // DRIVE_REMOTE = 4 includes drive letters mapped to a share.
+                    if unsafe { GetDriveTypeW(drive.as_ptr()) } == 4 {
+                        "mapped_network"
+                    } else {
+                        "local_path"
+                    }
+                }
+                _ => "unknown",
+            },
+            _ => "unknown",
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let transport = match File::open(path)
+        .and_then(|file| rustix::fs::fstatfs(file).map_err(Into::into))
+        .map(|stat| stat.f_type as u32)
+    {
+        Ok(0xff534d42 | 0xfe534d42) => "smb_mount",
+        Ok(0x6969) => "nfs_mount",
+        Ok(_) => "filesystem_path",
+        Err(_) => "unknown",
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let transport = {
+        let _ = path;
+        "filesystem_path"
+    };
+    progress::set_transport(transport);
+}
+
 fn regular_file(path: &Path) -> io::Result<()> {
     if !safe_metadata(path)?.is_file() {
         return Err(invalid(format!(
@@ -644,6 +868,13 @@ fn directory(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn disjoint(left: &Path, right: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let folded = (
+        PathBuf::from(left.to_string_lossy().to_lowercase()),
+        PathBuf::from(right.to_string_lossy().to_lowercase()),
+    );
+    #[cfg(windows)]
+    let (left, right) = (folded.0.as_path(), folded.1.as_path());
     if left.starts_with(right) || right.starts_with(left) {
         return Err(invalid("vault and workspace/output roots must be disjoint"));
     }
@@ -651,6 +882,12 @@ fn disjoint(left: &Path, right: &Path) -> io::Result<()> {
 }
 
 fn publish_bytes(target: &Path, bytes: &[u8], staging: &Path) -> io::Result<()> {
+    progress::measure(Stage::VaultMetadata, bytes.len() as u64, || {
+        publish_metadata_file(target, bytes, staging)
+    })
+}
+
+fn publish_metadata_file(target: &Path, bytes: &[u8], staging: &Path) -> io::Result<()> {
     let mut file = NamedTempFile::new_in(staging)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
@@ -661,6 +898,32 @@ fn publish_bytes(target: &Path, bytes: &[u8], staging: &Path) -> io::Result<()> 
             .parent()
             .ok_or_else(|| invalid("missing publication directory"))?,
     )
+}
+
+#[cfg(target_os = "linux")]
+fn publish_new_directory(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
+
+#[cfg(windows)]
+fn publish_new_directory(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let from = wide(from);
+    let to = wide(to);
+    // A concurrent publisher must never replace an existing directory.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {

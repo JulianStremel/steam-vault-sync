@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4MB
 const PROGRESS_INTERVAL_MS: u128 = 500;
 const PAUSE_POLL_MS: u64 = 250;
-const DEFAULT_TOOLTIP: &str = "Steam Vault Sync";
+const DEFAULT_TOOLTIP: &str = "Universal Vault";
 
 /// Shared control flags for the in-flight copy. Held in `tauri::State` so
 /// the pause/resume/cancel commands can flip them while the blocking copy

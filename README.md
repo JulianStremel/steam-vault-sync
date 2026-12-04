@@ -1,4 +1,25 @@
-# Steam Vault Sync
+# Universal Vault
+
+Universal Vault archives arbitrary projects into local or SMB repositories. The desktop Workbench manages vaults, registered workspaces, working copies and revisions. The engine is also available as the `universal-vault` command-line tool.
+
+## Workbench
+
+1. Under **Workspaces**, create or open a V3 vault. A vault can use an ordinary filesystem path or a supported SMB share.
+2. Register a workspace and a project. A project declares which relative paths belong in the repository.
+3. Bind a working copy with a local state folder, or attach a folder already created by the CLI.
+4. Use **Sync** to publish a revision. In **Snapshots**, name, verify, compare, or restore a revision. In **Operations**, see live timings for local disk, vault I/O and CPU work.
+5. On a working copy, preview or run hydration and recover interrupted operations. The eviction plan previews candidates. Destructive eviction is disabled.
+
+The Windows UI works with local NTFS working copies. Windows and Linux share the same engine. New workspaces use V3, and CLI compatibility fixtures continue to cover V1 and V2. See the [architecture](docs/VAULT_ARCHITECTURE.md) and [storage qualification](docs/p05-streaming-qualification.md).
+
+Run the desktop from this checkout with `npm ci` and `npm run tauri dev`. On Windows, the Rust MSVC toolchain and WebView2 runtime are required. The standard desktop build includes the optional Steam integration. To build a desktop bundle without the Steam add-on, run `npm run build:core` then `cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features custom-protocol`.
+
+## Optional Steam add-on
+
+The Steam add-on is off on first launch. Enable it from **Integrations** if you use Steam libraries. Its catalog and copy workflows use their existing Steam-specific storage. The instructions below describe that add-on and historical Steam Vault Sync releases.
+
+### Steam Vault Sync
+
 
 > Manage your Steam game library across external SSDs. Browse everything
 > on your vault drive from one place, copy what you want to play to your

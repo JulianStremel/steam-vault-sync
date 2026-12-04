@@ -176,7 +176,54 @@ A separate wire probe issued explicit SMB range reads on two sessions against a 
 | Process failure | Deterministic errors during journal, pack, index, manifest and hydration publication. A real child process was killed before index HEAD replacement. Retry preserved earlier revisions and working bytes. | Other kill timings, actual client/server power interruption and journal persistence on target hardware. |
 | Exhausted storage | Separate 4 MiB client and repository volumes returned real ENOSPC. A 12 MiB Samba share also filled during a 16 MiB sync. Both prior revisions verified. SHA-256 confirmed the local uncommitted file survived. Releasing reserved space allowed replay and retry. | On the tested server the recycle bin retained the discarded partial staging file. An administrator may need to free capacity before retry on such a NAS. |
 | SMB semantics | The mounted CLI bound and synchronized as UID 1000. A lock on one mount excluded a writer on the other. The second connection observed the new generation, verified both revisions and restored old bytes. Independent SMB sessions also checked simultaneous reads, no-clobber creation, byte-range exclusion, range reads, visibility across rename/replacement, a flush ACK, socket interruption, reconnect and rejection of the old handle. | Both connections were on one physical test host. Independent machines, a mounted client interrupted mid-commit, server restart, NAS firmware and stable-media durability remain open. |
-| Windows/NTFS | An unelevated PowerShell fixture covers portable name restrictions, case folding, a long path, junctions, file-sharing locks, exclusive writers and restoration. | No native Windows executor was available. All native assertions are pending. The working-copy, hydration and journal implementation currently requires Linux. Windows directory durability also remains unqualified. |
+| Windows/NTFS | Native archive/restore and the unelevated PowerShell fixture passed on NTFS; the follow-up below records 16 Rust tests, publication interruption/retry and Windows file-sharing checks. | File symlink creation was unavailable to the test account. Working-copy hydration and journal operations still require Linux. Windows SMB/UNC, actual full NTFS volumes and directory/power-loss durability remain unqualified. |
 | Eviction | Planning checks ownership, policy and the working tree. V3 additionally verifies the committed base revision's contents before listing eligible files. | Actual removal remains disabled. No backend has passed power-loss qualification. A persistent eviction journal, identity-checked race-safe unlink and partial-eviction replay must precede any destructive fixture trial. |
 
 The locked Rust suite passed all 22 tests, including the seven original prototype tests and three strict-profile tests. The locked core build, Clippy with warnings denied and the frontend production build passed. Full native Tauri compilation still requires the system libraries listed in the original assessment. The next independent qualification target is a native NTFS archive/restore run followed by the Windows working-copy port. [Fixture instructions](../crates/vault-core/qualification/README.md)
+
+## P0.4 follow-up: native Windows archive qualification (2026-12-03)
+
+**Executed environment.** Windows build 26200, x86-64 MSVC Rust 1.100.0 and PowerShell 7.6.9. The Rust suite and CLI fixture ran as an unelevated sandbox user with generated source/repository/output directories on the local NTFS TEMP volume. This is native Windows evidence, separate from the preceding Linux/CIFS runs.
+
+**Implementation.** Archive source files now use Windows `FILE_SHARE_READ`: concurrent readers are allowed, while existing write handles cause a sharing error and new writers or replacement are blocked for the lifetime of the read handle. Unix opening behavior is unchanged. This protects the individual file being streamed; it does not make a multi-file application snapshot consistent or qualify concurrent renames of trusted roots. Applications must still be quiescent. No repository format, profile identity or stored revision changes are introduced.
+
+The NTFS fixture now detects the filesystem using .NET `DriveInfo`, without requiring the CIM storage provider. It additionally checks a shared source writer, cold/warm cached index refresh with zero payload reads, and full scrub. It retains its non-administrator guard. Junction rejection, ownership/case overlap, invalid names, a path longer than 260 characters, exclusive writer locking, and old/new revision restoration passed. File symlink creation was unavailable for this account and is reported as a skip, not a passed assertion.
+
+**Publication failure coverage.** Test-only hooks surround indexed pack publication, index HEAD replacement and manifest publication. A platform-independent archive suite injects two native OS error codes at each of six boundaries (12 error cases), and kills a real child process at the same six boundaries. Assertions check the visible index generation and manifest count before retry, restore the previous revision byte-for-byte, preserve local new bytes, then reopen/retry and restore the new revision. Full scrub and exactly two final packs confirm that retries do not duplicate published payloads. These error codes simulate disk-full/disconnection; they are not native NTFS disk-full or Windows SMB disconnection tests.
+
+Three Windows-only tests also check rejection of an existing shared writer, prevention of writes/replacement during the source read, and a HEAD reader denying delete sharing. A blocked HEAD replacement leaves the original HEAD and prior revision intact; retry succeeds once the reader closes.
+
+**Validation performed on this checkout:**
+
+```powershell
+cargo test --locked --manifest-path crates/vault-core/Cargo.toml
+cargo clippy --locked --manifest-path crates/vault-core/Cargo.toml --all-targets -- -D warnings
+cargo build --locked --manifest-path crates/vault-core/Cargo.toml
+& ./crates/vault-core/qualification/windows.ps1 -VaultCli ./crates/vault-core/target/debug/universal-vault.exe
+```
+
+All 16 native Rust tests passed (5 new unit tests, 2 indexed tests, 6 portable legacy prototype tests and 3 strict-profile tests). Clippy with warnings denied, the locked core build and the NTFS CLI fixture passed. The Linux-only working-copy suite and Unix symlink test are excluded by platform configuration; they were not run in this follow-up. Neither the frontend nor full Tauri desktop was rebuilt for these core changes.
+
+**Next increment.** Port the working-copy filesystem operations, local index generation and journal persistence behind Windows-specific implementations, retaining the current Linux contracts. The Windows archive gate is now exercised, but Windows working copies, native UNC/SMB, full-volume recovery and stable-media durability remain open. `sync`, `hydrate`, `bind` and `recover` are still Linux-only. Eviction execution remains disabled.
+
+## Windows working copies on local NTFS
+
+Windows now uses the shared binding, policy, revision and journal logic for `bind`, `bind-base`, `sync`, `status`, `hydrate`, `recover` and `evict-plan`. Windows requires a v3 repository and checks that the repository, workspace and state live on fixed local NTFS drives. The state directory inherits its parent ACLs. Use a user-controlled workspace and a private state parent. Applications should be quiescent during sync. There is no conversion of existing repositories.
+
+The Windows scan hashes local files on both confirmation passes and reuses the v3 repository index and existing chunks. Windows directory handles block replacement of opened directories. File read handles deny concurrent write and delete access. Existing reparse points and Windows name aliases are rejected. The adapter assumes caller-controlled roots and does not provide application snapshots or protection from hostile simultaneous namespace changes. Hydration checks destinations before changing the project, verifies and flushes file contents in workspace-root staging, then uses a same-volume publication that refuses existing destinations. An interrupted process can leave a `~uv-hydrate-` file outside the registered project paths. Recovery resumes from the local journal and does not remove these staging remnants automatically.
+
+The native NTFS fixture exercises the CLI with generated files, including a long path. The Rust suite covers journal recovery after a real process kill during sync and after one file is published during hydration, as well as conflicts, blocked aliases, reparse points, and injected publication errors. See the [fixture commands](../crates/vault-core/qualification/README.md). Local process recovery does not qualify Windows UNC/SMB, actual full-volume recovery or stable-media durability. Eviction is a dry run.
+
+The Linux regression checks use Docker Desktop with fixtures on tmpfs, which supports the anonymous files used by Linux hydration. The checks exposed a tmpfs limitation: same-size writes in one clock tick can leave ctime unchanged. On that filesystem the working-copy scan rehashes local files and the v2 index verifies pack contents again. The v3 index still uses published generations.
+
+## Windows working copies with an SMB 3 UNC repository
+
+The Windows client now accepts an indexed v3 repository on a UNC share. It queries the Windows redirector using the repository marker's handle and requires SMB 3. It reads UNC path metadata through handles opened without following the final reparse point. The workspace and journal remain on fixed local NTFS drives. Windows handles authentication and signing according to its configured policy.
+
+The native Windows test uses Debian Samba 4.17.12 in Docker Desktop on WSL 2, with signed SMB and an authenticated loopback share. A real container kill interrupts sync before pack publication and interrupts hydration after the first file has been installed. The native Windows calls returned error 53 in both cases. After Samba restarted, recovery preserved local and historical bytes, completed the pending operations and cleared the journal. The test pauses only in the Rust test build and uses no injected I/O error for these interruptions. The older Samba 4.12.2 test image exhibited inconsistent Windows metadata and was not qualified for these operations.
+
+This qualifies process-level recovery for the tested Samba configuration and one cooperating writer. The test deliberately waits for the failed operation to return before restarting the endpoint. Other servers, transparent failover during an active call, stable-media durability and destructive eviction remain outside this qualification. See the [reproduction commands](../crates/vault-core/qualification/README.md#windows-unc-disconnect-and-recovery).
+
+## P0.5 large-scale storage and streaming
+
+V3 archive and sync now publish batches of rotated packs without changing the persistent format. The [P0.5 qualification report](p05-streaming-qualification.md) records memory bounds, measured benchmarks, interruption coverage and remaining limits.

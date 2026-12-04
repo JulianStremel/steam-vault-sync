@@ -377,3 +377,105 @@ Die Writer-Sperre umfasst die Operation. Der Client prüft den beobachteten HEAD
 **Lesepfade.** Ein kalter Client liest die Indexmetadaten und pro referenziertem Pack den 40-Byte-Header sowie den 32-Byte-Footer. Er prüft Größe, Domain, Identität, Datensatzgrenzen und dekodierte Längen aus der Tabelle. Bei einer Aktualisierung verwendet er hashgeprüfte lokale Tabellen und lädt fehlende Tabellen nach. Vorhandensein und Größe entfernter Tabellen werden auch bei Cachetreffern geprüft. Eine lokale, gesperrte Quittung erkennt einen beobachteten Generationsrückschritt oder einen abweichenden HEAD derselben Generation. Chunk-Lookups erfolgen im Speicher. Die Laufzeit und der Metadatenverkehr wachsen weiterhin mit der Anzahl der Packs, der Speicherbedarf mit der Chunkanzahl einer Domain. Der lokale Cache ist entbehrlich und keine gemeinsame SMB-Datenbank. `scrub` liest den autoritativen Index und prüft sämtliche gespeicherten und dekodierten Packinhalte der gewählten Domain. `verify` und `restore` prüfen jede benötigte Chunkfolge einer Revision.
 
 **Betriebsgrenzen.** Ein Linux-Client kann Format 3 über ein gemountetes SMB-Repository verwenden. Zustand und Arbeitsdateien liegen auf qualifizierbaren lokalen Dateisystemen. Der Prüfstand umfasste Samba, zwei Linux-CIFS-Verbindungen, eine nicht privilegierte CLI, Prozessabbruch und volle Volumes. Die Messwerte, Mountoptionen und Reproduktionsschritte stehen im [Repository-Audit](repository-assessment.md). Der erfolgreiche Flush betrifft das Verhalten des getesteten Servers. Ein Nachweis für nichtflüchtige Speicherung nach Stromverlust, reale NAS-Firmware und ein nativer Windows-Arbeitskopiepfad stehen aus. Eviction bleibt ein Planungsbefehl. Die v3-Planung prüft die Basisrevision vollständig. Ein Destruktivpfad erfordert zusätzlich dauerhaft gespeicherte Eviction-Schritte, belegte Backend-Durabilität und eine rennsichere Prüfung des unveränderten lokalen Objekts unmittelbar vor dem Entfernen.
+
+## 21. Native Windows-Archivprüfung
+
+Am 03.12.2026 wurden der Core und die CLI nativ mit Rust 1.100.0 für Windows/MSVC unter einem nicht privilegierten Benutzer auf NTFS geprüft. Alle 16 auf Windows aktivierten Rust-Tests, Clippy mit Warnungen als Fehler, Core-Build und die PowerShell-Qualifikation bestanden. Die Linux-Arbeitskopientests wurden dabei nicht ausgeführt. Die Testdaten lagen ausschließlich in neu erzeugten temporären Verzeichnissen. Details und reproduzierbare Befehle stehen im [Repository-Audit](repository-assessment.md#p04-follow-up-native-windows-archive-qualification-2026-12-03).
+
+Der Windows-Archivpfad öffnet Quelldateien mit `FILE_SHARE_READ`. Andere Leser bleiben zulässig; vorhandene Writer führen zum Abbruch, und während des Lesens sind neue Schreibzugriffe und Ersetzen der Datei gesperrt. Diese dateibezogene Prüfung ersetzt weder Anwendungskoordination noch einen konsistenten Snapshot mehrerer Dateien. Ruhende Anwendungen und kontrollierte Roots bleiben Voraussetzung.
+
+Neue Test-Hooks prüfen Fehler und echte Prozessabbrüche vor und nach Pack-, Index-HEAD- und Manifestveröffentlichung. Vor Wiederholung werden sichtbare Generation und Manifestanzahl geprüft; danach müssen alte und neue Revision bitidentisch restaurierbar bleiben. Ein Windows-Leser, der das Ersetzen von HEAD blockiert, darf keinen Verlust des alten HEAD verursachen. Die Hooks sind ausschließlich in Test-Builds aktiv; Formate und historische IDs bleiben unverändert.
+
+Die native CLI-Prüfung deckt Junctions, lange Pfade, Namen/Ownership, Datei- und Writer-Sperren, historischen Restore, Index-Refresh ohne Nutzdatenlesen und vollständigen Scrub ab. Die Erstellung eines Datei-Symlinks war für den Testbenutzer nicht möglich und wurde ausdrücklich übersprungen. Native Windows-Arbeitskopien einschließlich Hydration und Journal, UNC/SMB, tatsächlicher voller NTFS-Speicher und Verzeichnis-/Stromausfalldurabilität stehen weiterhin aus. Die unter Windows derzeit leere Verzeichnis-Flush-Implementierung ist keine Durabilitätsgarantie. Eviction-Ausführung bleibt deaktiviert.
+## P0.5 – Pack-Rotation und spätere Snapshot-Identität
+
+V3 veröffentlicht pro Archivierung oder Sync mehrere unveränderliche Packs. Der Pack-Writer entscheidet anhand der tatsächlichen kodierten Größe und begrenzt zusätzlich die Anzahl der Records pro Pack. Der Katalog erhält je abgeschlossenem Pack eine separate unveränderliche Tabelle. Sobald die gesamte Quelle geprüft ist, vergleicht der Katalog den erwarteten HEAD und macht alle neuen Tabellen mit einem HEAD-Wechsel sichtbar. Das Manifest wird erst nach erneuter Referenzprüfung publiziert. V1 und V2 behalten ihre Schreib- und Leseformate. Auch V3 behält sein bestehendes Format und die bisherigen IDs.
+
+Physische Operationen (Pack schreiben, synchronisieren, verifizieren und als unveränderliches Objekt veröffentlichen) bleiben von der Katalogkoordination (erwarteten HEAD prüfen, Generationen atomar veröffentlichen) getrennt. Ein späterer aktiver Server soll diese Objekte und Generationen koordinieren können. Chunking, Profilprüfung und Hashing gehören weiterhin in den gemeinsamen Kern. Die vorläufige Implementierung bindet noch direkt an ein Dateisystem. V3 hat weiterhin keinen Projekt-HEAD für mehrere Autoren.
+
+Heute bestimmt das kanonische Manifest die Revisions-ID und enthält die tatsächliche Kodierungsdomäne. Eine spätere stabile Snapshot-ID soll Projekt, logischen Inhalt und zugesicherte Metadaten unabhängig von Codec, Profil und Packposition identifizieren. Ein versioniertes, unveränderliches Mapping ordnet der Snapshot-ID physische Domain- und Chunk-Referenzen zu. Eine Neuverpackung oder Rekodierung veröffentlicht und prüft zunächst ein vollständiges neues Mapping und wechselt erst danach die Zuordnung unter Generationskontrolle. Alte Zuordnungen bleiben für aktive Leser und Recovery erhalten. Bestehende V3-IDs bleiben als historische Referenzen gültig. Ein solches Mapping und seine Migration sind noch nicht implementiert.
+
+### Metadaten und Eviction
+
+Die aktuelle Revision sichert Bytes, relative Pfade und Verzeichnisse. Eine Kopie für die spätere Freigabe lokalen Speicherplatzes muss zusätzlich folgende Metadaten erfassen und auf dem Ziel nachweisbar rekonstruieren können.
+
+| Metadaten | Voraussetzung für spätere Eviction |
+|---|---|
+| Ausführungsrechte, POSIX-Modus, ACLs und Besitzer | Abweichende Zugriffs- und Ausführungssemantik muss wiederherstellbar sein. Besondere Modi und plattformspezifische Rechte blockieren ohne verifizierten Restore. |
+| Zeitstempel | Änderungszeit mit dokumentierter Auflösung erhalten. Erstellungs- und Zugriffszeit brauchen einen expliziten Plattformvertrag. Ohne Vertrag blockieren, wenn die Policy diese Zeiten als wesentlich einstuft. |
+| Symlinks, Junctions, weitere Reparse Points und Hardlinks | Verknüpfungssemantik und Ziele explizit modellieren. Nicht unterstützte Verknüpfungen und harte Mehrfachverweise blockieren. |
+| Sparse-Dateien, Kompression und Verschlüsselung des Dateisystems | Logische Bytegleichheit reicht nicht für Sparse-Dateien, wenn eine dichte Wiederherstellung Platzbedarf oder Verhalten ändert. Sparse-Holes und Dateisystemattribute müssen rekonstruierbar sein oder die Freigabe blockieren. |
+| Windows Alternate Data Streams, Linux-xattrs, Datei-Flags und andere Plattformattribute | Zusätzliche Datenströme und Attribute erfassen und prüfen. Unbekannte oder nicht lesbare Metadaten blockieren standardmäßig. |
+
+Eviction-Ausführung bleibt deaktiviert. Ein künftiger Freigabeplan muss neben den Inhaltsreferenzen die Metadaten-Unterstützung für Quelle und Restore-Ziel prüfen und vor dem Löschen erneut mit der Arbeitskopie abgleichen.
+
+## Desktop-Workbench und statische Add-ons
+
+Der Desktop-Katalog liest die unveränderlichen Workspace- und Projektregistrierungen eines ausgewählten Vaults. Der Client speichert Vault- und Arbeitskopienpfade lokal. Die Arbeitskopien-Übersicht liest die geprüften lokalen Zustandsdateien und funktioniert auch bei einem vorübergehend unerreichbaren Vault. Ihr Materialisierungs- und Basisstatus beschreibt den letzten gespeicherten Zustand. Eine aktuelle Bestandsprüfung ist ein eigener Vorgang.
+
+Der generische Client kann V3-Vaults erstellen, Workspaces und Projekte registrieren sowie Arbeitskopien binden und bestehende Bindungen öffnen. Sync, Hydration, Restore und Journal-Recovery verwenden denselben Vault-Core wie die CLI. Eine Arbeitskopie wird in einem temporären Geschwisterordner vorbereitet und ohne Überschreiben des Zielpfads veröffentlicht. Ein Fehler vor der Veröffentlichung lässt den Zielpfad frei. Diese Prüfung qualifiziert den Wiederanlauf nach Fehlern im Prozess und trifft keine Aussage über Stromausfälle.
+
+Steam ist ein statisch kompiliertes, standardmäßig deaktiviertes Add-on unter **Integrations**. Der Build ohne Standardfeatures registriert keine nativen Steam-Befehle. Die Generik des Clients hängt weder von Steam-Erkennung noch von dessen Bestandsdaten ab. Bestehende Steam-Vaults bleiben im Add-on zugänglich. Die optionale Aktivierung ist keine dynamische Plugin-Schnittstelle.
+
+Der Transferabbruch wirkt an sicheren Stellen zwischen Dateien, Chunks und Indexobjekten. Ein blockierter Dateisystemaufruf kann weiterhin bis zur Rückkehr des Systems warten. Ein Sync oder eine Hydration mit begonnenem Journal kann anschließend Recovery erfordern. Unfertige Restores verbleiben im temporären Ziel des Vorgangs und werden beim kooperativen Abbruch verworfen. Die Entladeprüfung ist eine Vorschau. Destruktive Eviction bleibt deaktiviert.
+
+`catalog VAULT` liefert die Registrierungsliste. `inspect-copy STATE` liest den letzten lokalen Arbeitskopienzustand. `inspect-revision VAULT REVISION` und `compare VAULT FROM TO [AFTER_PATH]` prüfen die adressierten Manifeste ohne Pack-Payloads zu lesen. Der Vergleich bleibt innerhalb eines Projekts und einer Encoding-Domain und liefert höchstens 200 Pfade pro Seite. Die Workbench zeigt bekannte Revisionen aus lokalen Basen und aus dieser Sitzung. Ein dauerhaftes vollständiges Snapshot-Verzeichnis bleibt davon getrennt.
+
+### Benannte Snapshots und Recovery in der Workbench
+
+V3 speichert Snapshot-Namen als unveränderliche, checksummierte Repository-Metadaten. Ein Name ist innerhalb eines Projekts eindeutig und verweist auf eine bereits publizierte Revision. Wiederholtes Benennen derselben Revision ist idempotent. CLI und Workbench lesen dieselben Einträge seitenweise. Das Pack- und Manifestformat bleibt gleich. Die Namen ändern weder die Aufbewahrung noch die direkten Verweise der heutigen Manifeste auf Encoding-Domänen.
+
+Der Desktop liest den Journalstatus lokal. Ein unterbrochener Sync vor der Vorbereitung seiner Revision kann offline verworfen werden. Die Arbeitsdateien und ältere Revisionen bleiben erhalten. Vorbereitete Publikationen und unterbrochene Hydrationsvorgänge verwenden Recovery. Die Vorschau zur Entladung qualifiziert Kandidaten anhand der Policy und prüft das Archiv.
+Die Hydrationsvorschau verwendet dieselbe Drei-Wege-Prüfung wie Hydration. Sie meldet neu installierbare Pfade, lokale Konflikte und erforderliche Ersetzungen oder Löschungen. Arbeitsdateien und Journal bleiben unverändert. Die Aktion Verify prüft Manifeste und referenzierte Daten mit der bestehenden Engine-Integritätsprüfung.
+
+Restore veröffentlicht unter Windows und Linux das vollständig geprüfte Ergebnis mit einem exklusiven Verzeichnis-Rename. Ein Prozessabbruch kann ein erkennbares Staging-Verzeichnis hinterlassen. Die Veröffentlichung ersetzt keinen bestehenden Zielordner und sagt nichts über Stromausfall-Durabilität aus.
+
+## P0.6 – Qualifikation der sicheren Eviction
+
+Der Windows-Qualifikationspfad ist nur in Unit-Test-Binaries eingebaut. Er verarbeitet eine ausdrücklich gewählte Datei auf einer lokal gebundenen NTFS-Arbeitskopie. Der produktive Client und die CLI bieten die vorhandene Vorschau. Die Linux-Arbeitskopie übernimmt die abweisende Journal-Erkennung und ihre bisherigen Sync-, Hydrations- und Recovery-Pfade.
+
+1. Lokalen Zustand und Repository exklusiv koordinieren. Die effektive Policy erneut unter Schutz der Policy-Datei lesen und nur `managed` akzeptieren. Das veröffentlichte Manifest und alle referenzierten Bytes der Arbeitskopiebasis prüfen.
+2. Den exakten Dateinamen relativ zum gehaltenen Handle des Elternverzeichnisses ohne Reparse-Auflösung öffnen. Ein Handle mit Lese- und DELETE-Recht ohne Freigabe für Schreiben oder Löschen hält die Datei für Identitäts- und Inhaltsprüfung. NTFS-Volumenkennung und 128-Bit-IDs von Datei, Elternverzeichnis und Quarantäne prüfen. Den Journalstand mit Revision, Objektidentität und Inhalts-Hash vor der Namespace-Änderung speichern.
+3. Per Handle und ohne Ersetzung in die Quarantäne auf demselben Volume umbenennen. Über dasselbe Handle Inhalt und Dateieigenschaften erneut prüfen. Erst dann den Pfad im Arbeitskopiezustand als unmaterialisiert markieren. Ein offener Vorgang lässt sich offline rückgängig machen, wenn Ort, Eltern- und Dateiidentität und Inhalt eindeutig sind. Ein neu angelegter Quellpfad wird niemals überschrieben.
+4. Eine separate Freigabe der quarantänisierten Bytes verlangt nochmals einen lesbaren, bytegeprüften Vault und die aktuelle Policy. Im Test setzt FileDispositionInfo die Entfernung am geöffneten Quarantäne-Handle. Der Vorgang speichert vorab ein Journal. Vor dem Abschluss prüft er, ob die Quarantänedatei fehlt und ihre NTFS-ID auf dem Volume nicht mehr geöffnet werden kann. Eine gegen ein noch lebendes Verzeichnis kontrollierte Stale-ID-Antwort wurde auf dem Testsystem beobachtet. Dieses Verhalten bleibt auf den Testpfad beschränkt und braucht eine eigene Plattformqualifikation. Bei einem Fehler bleiben Journal oder Quarantäne zur Prüfung erhalten.
+
+Die lokale Quarantäne ermöglicht einen Rollback auch ohne Netzverbindung und behält das Originalobjekt bis zur Freigabe. Sie beansprucht bis dahin denselben lokalen Platz. Eine spätere optionale Betriebsart ohne Quarantäne braucht eine eigene Sicherheitsqualifikation. Eine erfolgreiche Umbenennung, ein Flush oder ein Kill-Test sagt nichts über Stromausfall-Durabilität, Archiv-Redundanz oder die Abwehr eines unkoordinierten NAS-Writers aus.
+
+Claude Code hat unabhängige Gegenprüfung zu Namespace, Sharing und Wiederanlauf geliefert. Der Testpfad prüft beide Elternidentitäten und revalidiert den offenen Dateihandle unmittelbar vor und nach dem Rename und vor der endgültigen Entfernung. Die Rename-Operation ist an den Zielordner-Handle gebunden und ersetzt keine konkurrierend angelegte Datei. Für die Produktfreigabe fehlen der durchgängig handle-relative Zugriff auf alle Vorfahren, der atomare Ausschluss von Metadatenänderungen zwischen Prüfung und Entfernung sowie die Qualifikation weiterer Speicher- und Plattformkonfigurationen. Win32 dokumentiert die Handle-basierte Operation und das Ersetzungsverhalten. Das Linux-Pfad-API verknüpft die Entfernung nicht mit einer erwarteten Inode-ID. [Windows FileRenameInfo](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info) · [Windows CreateFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilea) · [Linux unlinkat](https://www.kernel.org/pub/linux/docs/man-pages/book/man-pages-6.12.pdf#page=1088)
+
+### NTFS-Stromverlust und Wiederanlauf
+
+Am 04.12.2026 liefen die Tests in netzlosen Windows-PE-Wegwerf-VMs mit QEMU/KVM in Docker auf WSL. Jeder Fall hatte einen frischen virtuellen NTFS-Datenträger mit direkter Backing-File-I/O. Ein separater FAT-Datenträger meldete den Haltepunkt. Der Runner beendete QEMU per bestätigtem SIGKILL und startete eine neue VM mit demselben NTFS-Abbild. Der abrupte Stopp verwarf den Gastspeicher.
+
+Ein erster Lauf verlor die ungeflushte Testmarke und endete vor der Journalprüfung. Danach wurde der Ausgangszustand mit Marker, Arbeitskopie und V3-Basis in allen Fällen separat geflusht. Das Testbackend fordert in den vier Qualifikationsfällen zusätzlich einen NTFS-Volume-Flush für Journal, Namespace-Änderung und Abschluss an. Die dokumentierte Volume-Operation braucht administrative Rechte und läuft hier nur als WinPE SYSTEM auf dem markierten Testdatenträger. [Microsoft FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
+
+| Halt unmittelbar nach | Mit Volume-Flush an der Transaktionsgrenze | Kontrolllauf ohne diesen Flush |
+|---|---|---|
+| Eviction-Intent geschrieben, vor dem Rename | Recovery bestanden | Eviction-Intent fehlte |
+| Rename in Quarantäne | Recovery bestanden | |
+| Rollback-Rename an den ursprünglichen Pfad | Recovery bestanden | |
+| Entfernen der Quarantänedatei | Recovery und Hydration bestanden | Purge-Intent fehlte |
+
+Die vier Wiederanläufe verifizierten die vorhandene V3-Revision, wiederholten die Recovery zweimal und verglichen die Dateibytes und die Revisions-ID nach dem Sync. Die beiden Kontrollläufe konnten die V3-Basis lesen, scheiterten aber an den fehlenden Journal-Intents. Sieben Konkurrenz- und Metadaten-Fixtures bestanden unter Windows PE. Die native Windows-Suite bestand mit 47 Tests, die Linux-Regressionen und Clippy ebenfalls. Der Befund gilt für diesen virtuellen NTFS-Aufbau. Physische Medien, Controller-Caches, NAS-Speicher und ein unprivilegiertes Windows-Backend brauchen eigene Nachweise. [Reproduzierbarer VM-Test](../crates/vault-core/qualification/ntfs-vm/README.md)
+
+### Metadaten, die eine produktive Freigabe blockieren
+
+Eine zugelassene Datei braucht vollständig lesbare und am Ziel verifiziert reproduzierbare Semantik. Unbekannte oder nicht prüfbare Metadaten blockieren standardmäßig.
+
+| Kategorie | Bewahrung vor Freigabe |
+|---|---|
+| Rechte und Identitäten | POSIX-Modus einschließlich Executable-, Set-ID- und Sticky-Bits, UID/GID, Windows-Owner/ACL/SACL, ergänzende Zugriffsregeln |
+| Zeiten und Ortssemantik | Unterstützte Zeitstempel einschließlich Auflösung, NTFS-Änderungszeit soweit zugesichert, Namenssemantik wie Unicode, Case und 8.3-Aliase |
+| Verknüpfungen und Sondertypen | Symlinks, Junctions, sonstige Reparse Points, Hardlink-Gruppen, Gerätedateien, FIFOs und Sockets |
+| Weitere Daten und Attribute | NTFS-ADS und Extended Attributes, Linux-xattrs einschließlich Capabilities, Datei-Flags, Offline-/Cloud-Placeholder, EFS und Kompression |
+| Speicherlayout | Sparse-Holes, Allocated-Ranges und sonstige Dateisystemeigenschaften, die Speicherbedarf oder Verhalten beim Restore ändern |
+
+Die NTFS-Fixtures prüfen unter anderem eine abgelehnte Schreibfreigabe, Hardlinks, ADS, Extended Attributes, nach dem Journal gesetzte Dateiattribute, konkurrierende Ziele, verschobene oder ersetzte Objekte, fehlende Vault-Packs und eine geänderte Policy. V3 sichert Dateibytes und Namespace. Die getesteten Inhaltsprüfungen qualifizieren keine Wiederherstellung der übrigen Metadaten.
+
+### Logische Identität und physische Zuordnung
+
+`logical-snapshot-id VAULT REVISION` berechnet eine versionierte Identität aus der Projekt-ID, den sortierten expliziten Namespace-Einträgen, Dateigrößen und vollständigen verifizierten Datei-Hashes. Kodierungsprofil, Chunk-Grenzen und Packpositionen gehen nicht in diese Formel ein. Die Ausgabe enthält getrennt die verwendete physische Revisions-ID. V3-Manifeste, benannte Snapshots und deren bisherige IDs bleiben lesbar. Die reine Berechnung schreibt keine Zuordnung. `record-logical-mapping VAULT REVISION` publiziert nach Inhaltsprüfung einen checksummierten, unveränderlichen Beleg für das Paar aus logischer ID und physischer Revision. `resolve-logical-mapping VAULT LOGICAL PHYSICAL` prüft einen explizit gewählten Beleg und sein Manifest. Die Zuordnung sagt keine erweiterte Metadatenbewahrung zu.
+
+Vor einem Format-Freeze muss die Auswahl der aktiven Repräsentation mit einer persistenten Generation und Retentionsregeln abgesichert werden. Ein Wechsel prüft den vollständigen logischen Inhalt der neuen Repräsentation und veröffentlicht per erwartetem Vorgänger. IDs bestehender V3-Manifeste bleiben als historische Aliase auflösbar. Alte Mappings und ihre Objekte bleiben während aktiver Lesegenerationen und Recovery erreichbar.
+
+Der Repository-Koordinator verantwortet dafür drei konkrete Aufgaben: eine generationstreue, lesbare Auflösung mit einem Retentions-Pin halten, neue physische Zuordnungen per Vergleich mit der erwarteten Generation publizieren und Prüfung und Retention gemeinsam gegen Löschung abschirmen. Die physische Schicht liest, verifiziert und schreibt weiterhin unveränderliche Packs. Der passive Dateisystem-Client nutzt derzeit seinen vorhandenen Repository-Lock. Ein aktiver Server soll später denselben Vertrag mit Fencing und ausfallfesten Pins erfüllen.

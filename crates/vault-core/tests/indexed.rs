@@ -7,6 +7,76 @@ fn report(v: &Vault, cache: &Path, scrub: bool) -> Value {
 }
 
 #[test]
+fn cli_reports_transfer_stages_without_changing_stdout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let work = tmp.path().join("work");
+    let out = tmp.path().join("out");
+    fs::create_dir(&work).unwrap();
+    fs::create_dir(&out).unwrap();
+    let vault = Vault::init_indexed(&repo).unwrap();
+    vault.add_workspace("w", &work, 1).unwrap();
+    vault.add_project("p", "w", None, &["file".into()]).unwrap();
+    let data = b"test archive and restore with telemetry";
+    fs::write(work.join("file"), data).unwrap();
+
+    let run = |args: &[&Path]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_universal-vault"))
+            .arg("--progress-json")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let sample: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        assert_eq!(sample["event"], "transfer_progress");
+        assert_eq!(sample["finished"], true);
+        assert!(sample["elapsed_ms"].as_f64().unwrap() > 0.0);
+        (
+            String::from_utf8(output.stdout).unwrap().trim().to_owned(),
+            sample,
+        )
+    };
+    let bytes = |sample: &Value, stage: &str| {
+        sample["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["stage"] == stage)
+            .unwrap()["completed_bytes"]
+            .as_u64()
+            .unwrap()
+    };
+    let (revision, archive) = run(&[
+        Path::new("archive"),
+        &repo,
+        &work,
+        Path::new("p"),
+        Path::new("file"),
+    ]);
+    assert_eq!(bytes(&archive, "local_read"), data.len() as u64);
+    assert_eq!(bytes(&archive, "compress"), data.len() as u64);
+    assert!(bytes(&archive, "vault_write") > 0);
+    assert_eq!(archive["pack_accesses"]["staged_creates"], 1);
+    assert_eq!(archive["pack_accesses"]["verification_opens"], 1);
+    assert_eq!(archive["pack_accesses"]["payload_opens"], 0);
+    let (restored, restore) = run(&[Path::new("restore"), &repo, Path::new(&revision), &out]);
+    assert_eq!(bytes(&restore, "local_write"), data.len() as u64);
+    assert!(bytes(&restore, "vault_read") > 0);
+    assert_eq!(restore["pack_accesses"]["metadata_opens"], 1);
+    assert_eq!(restore["pack_accesses"]["payload_opens"], 1);
+    assert_eq!(restore["pack_accesses"]["staged_creates"], 0);
+    let restored = Path::new(&restored);
+    assert!(restored
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("vault-restore-"));
+    assert_eq!(fs::read(restored.join("file")).unwrap(), data);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+}
+
+#[test]
 fn checkpoint_refresh_scrub_and_stale_generation() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");

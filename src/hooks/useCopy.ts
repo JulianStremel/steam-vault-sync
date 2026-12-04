@@ -22,7 +22,7 @@ interface ErrorPayload {
   error: string;
 }
 
-export function useCopy() {
+export function useCopy(subscribe = false) {
   const setActiveCopy = useLibraryStore((s) => s.setActiveCopy);
   const updateActiveCopy = useLibraryStore((s) => s.updateActiveCopy);
   const completeActiveCopy = useLibraryStore((s) => s.completeActiveCopy);
@@ -33,7 +33,13 @@ export function useCopy() {
   const removeGame = useLibraryStore((s) => s.removeGame);
 
   useEffect(() => {
+    if (!subscribe) return;
+    let disposed = false;
     const unlistenFns: Array<() => void> = [];
+    const track = (stop: () => void) => {
+      if (disposed) stop();
+      else unlistenFns.push(stop);
+    };
 
     listen<ProgressPayload>("copy://progress", (e) => {
       updateActiveCopy({
@@ -43,15 +49,15 @@ export function useCopy() {
         etaSeconds: e.payload.etaSeconds,
         status: "copying",
       });
-    }).then((u) => unlistenFns.push(u));
+    }).then(track).catch(console.error);
 
     listen<string>("copy://paused", () => {
       updateActiveCopy({ status: "paused" });
-    }).then((u) => unlistenFns.push(u));
+    }).then(track).catch(console.error);
 
     listen<string>("copy://resumed", () => {
       updateActiveCopy({ status: "copying" });
-    }).then((u) => unlistenFns.push(u));
+    }).then(track).catch(console.error);
 
     listen<DonePayload>("copy://done", (e) => {
       const active = useLibraryStore.getState().activeCopy;
@@ -66,7 +72,7 @@ export function useCopy() {
       }
       completeActiveCopy();
       void e;
-    }).then((u) => unlistenFns.push(u));
+    }).then(track).catch(console.error);
 
     // Vault push completion: don't mark-installed (game was already
     // installed locally), don't fire steam://install (that would
@@ -74,20 +80,21 @@ export function useCopy() {
     // the progress panel.
     listen<DonePayload>("vault-push://done", () => {
       completeActiveCopy();
-    }).then((u) => unlistenFns.push(u));
+    }).then(track).catch(console.error);
 
     listen<ErrorPayload>("copy://error", (e) => {
       failActiveCopy(e.payload.error);
-    }).then((u) => unlistenFns.push(u));
+    }).then(track).catch(console.error);
 
     listen<ErrorPayload>("copy://cancelled", () => {
       completeActiveCopy();
-    }).then((u) => unlistenFns.push(u));
+    }).then(track).catch(console.error);
 
     return () => {
+      disposed = true;
       unlistenFns.forEach((fn) => fn());
     };
-  }, [updateActiveCopy, completeActiveCopy, failActiveCopy, markInstalled]);
+  }, [subscribe, updateActiveCopy, completeActiveCopy, failActiveCopy, markInstalled]);
 
   const startCopy = useCallback(
     async (game: Game, destLibrary: LocalLibrary) => {

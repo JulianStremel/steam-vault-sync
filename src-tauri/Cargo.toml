@@ -1,7 +1,7 @@
 [package]
 name = "vaultsync"
 version = "0.3.0"
-description = "Steam Vault Sync — manage your Steam game vault across external SSDs"
+description = "Universal Vault — versioned project storage and working copies"
 authors = ["Leandro Sanchez <leandrorsanchez@gmail.com>"]
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/lrsanchez/steam-vault-sync"
@@ -23,15 +23,21 @@ tauri-plugin-store = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
-tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
-keyvalues-parser = "0.2"
-uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.32", features = ["bundled"] , optional = true }
+tokio = { version = "1", features = ["full"] , optional = true }
+reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false , optional = true }
+keyvalues-parser = { version = "0.2", optional = true }
+uuid = { version = "1", features = ["v4"] , optional = true }
 thiserror = "1"
-sysinfo = "0.32"
-walkdir = "2"
-once_cell = "1"
+sysinfo = { version = "0.32", optional = true }
+walkdir = { version = "2", optional = true }
+once_cell = { version = "1", optional = true }
+universal-vault = { path = "../crates/vault-core" }
 
 [features]
+default = ["steam-addon"]
+steam-addon = [
+    "dep:rusqlite", "dep:tokio", "dep:reqwest", "dep:keyvalues-parser",
+    "dep:uuid", "dep:sysinfo", "dep:walkdir", "dep:once_cell",
+]
 custom-protocol = ["tauri/custom-protocol"]

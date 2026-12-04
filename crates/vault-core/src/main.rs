@@ -1,30 +1,83 @@
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 use universal_vault::Vault;
 
 fn main() {
-    if let Err(error) = run() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let result = if args.first().is_some_and(|arg| arg == "--progress-json") {
+        universal_vault::progress::observe(
+            || run(&args[1..]),
+            |sample| {
+                if let Ok(json) = serde_json::to_string(&sample) {
+                    let _ = writeln!(io::stderr().lock(), "{json}");
+                }
+            },
+        )
+    } else {
+        run(&args)
+    };
+    if let Err(error) = result {
         eprintln!("universal-vault: {error}");
         std::process::exit(1);
     }
 }
 
-fn run() -> io::Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match args.as_slice() {
-        #[cfg(target_os = "linux")]
+fn run(args: &[std::ffi::OsString]) -> io::Result<()> {
+    match args {
+        #[cfg(any(target_os = "linux", windows))]
         [cmd, vault, root, project, state, policy @ ..] if cmd == "bind" && policy.len() <= 1 => {
             universal_vault::working::bind(Path::new(vault),Path::new(root),utf8(project)?,Path::new(state),policy.first().map(Path::new))?;
         }
-        #[cfg(target_os = "linux")]
-        [cmd,state] if matches!(utf8(cmd)?, "sync" | "status" | "evict-plan" | "recover") => {
+        #[cfg(any(target_os = "linux", windows))]
+        [cmd,state] if matches!(utf8(cmd)?, "sync" | "status" | "evict-plan" | "recover" | "abort-sync") => {
             println!("{}",universal_vault::working::run(utf8(cmd)?,Path::new(state),None)?);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         [cmd,state,revision] if cmd=="hydrate" || cmd=="bind-base" => {
             println!("{}",universal_vault::working::run(utf8(cmd)?,Path::new(state),Some(utf8(revision)?))?);
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        [cmd, state, revision] if cmd == "hydrate-plan" => {
+            let plan = universal_vault::working::preview_hydration(Path::new(state), utf8(revision)?)?;
+            println!("{}", serde_json::to_string(&plan)?);
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        [cmd, state] if cmd == "inspect-copy" => {
+            println!("{}", serde_json::to_string(&universal_vault::working::inspect(Path::new(state))?)?);
+        }
+        [cmd, vault] if cmd == "catalog" => {
+            println!("{}", serde_json::to_string(&Vault::open(Path::new(vault))?.project_catalog()?)?);
+        }
+        [cmd, vault, revision] if cmd == "record-logical-mapping" => {
+            let identity = Vault::open(Path::new(vault))?.record_logical_mapping(utf8(revision)?)?;
+            println!("{}", serde_json::to_string(&identity)?);
+        }
+        [cmd, vault, logical, physical] if cmd == "resolve-logical-mapping" => {
+            let identity = Vault::open(Path::new(vault))?.resolve_logical_mapping(utf8(logical)?, utf8(physical)?)?;
+            println!("{}", serde_json::to_string(&identity)?);
+        }
+        [cmd, vault, revision] if cmd == "logical-snapshot-id" => {
+            let identity = Vault::open(Path::new(vault))?.logical_snapshot_identity(utf8(revision)?)?;
+            println!("{}", serde_json::to_string(&identity)?);
+        }
+        [cmd, vault, revision] if cmd == "inspect-revision" => {
+            let info = Vault::open(Path::new(vault))?.inspect_revision(utf8(revision)?)?;
+            println!("{}", serde_json::to_string(&info)?);
+        }
+        [cmd, vault, from, to, after @ ..] if cmd == "compare" && after.len() <= 1 => {
+            let after = after.first().map(|value| utf8(value)).transpose()?;
+            let diff = Vault::open(Path::new(vault))?.compare_revisions(utf8(from)?, utf8(to)?, after)?;
+            println!("{}", serde_json::to_string(&diff)?);
+        }
+        [cmd, vault, name, revision] if cmd == "snapshot-name" => {
+            let snapshot = Vault::open(Path::new(vault))?.name_snapshot(utf8(name)?, utf8(revision)?)?;
+            println!("{}", serde_json::to_string(&snapshot)?);
+        }
+        [cmd, vault, after @ ..] if cmd == "snapshots" && after.len() <= 1 => {
+            let after = after.first().map(|value| utf8(value)).transpose()?;
+            println!("{}", serde_json::to_string(&Vault::open(Path::new(vault))?.named_snapshots(after)?)?);
         }
         [cmd, vault] if cmd=="init-indexed"=>{ Vault::init_indexed(Path::new(vault))?; }
         [cmd,vault,level,cache @ ..] if (cmd=="index-refresh" || cmd=="scrub") && cache.len()<=1 =>{
@@ -58,7 +111,7 @@ fn run() -> io::Result<()> {
         }
         _ => return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage:\n  init-indexed VAULT | index-refresh VAULT LEVEL [CACHE_DIR] | scrub VAULT LEVEL [CACHE_DIR]\n  Linux working copies: bind VAULT ROOT PROJECT STATE [POLICY.json] | bind-base STATE REVISION | sync STATE | status STATE | hydrate STATE REVISION | evict-plan STATE | recover STATE\n  universal-vault init-strict VAULT\n  universal-vault workspace-add VAULT ID ROOT LEVEL\n  universal-vault project-add VAULT WORKSPACE PROJECT inherit|LEVEL PATH...\n  universal-vault init VAULT\n  universal-vault archive VAULT WORKSPACE PROJECT PATH...\n  universal-vault verify VAULT REVISION\n  universal-vault restore VAULT REVISION OUTPUT_PARENT",
+            "usage:\n  catalog VAULT | inspect-copy STATE\n  inspect-revision VAULT REVISION | logical-snapshot-id VAULT REVISION | record-logical-mapping VAULT REVISION | resolve-logical-mapping VAULT LOGICAL PHYSICAL | compare VAULT FROM TO [AFTER_PATH]\n  snapshot-name VAULT NAME REVISION | snapshots VAULT [AFTER_ID]\n  init-indexed VAULT | index-refresh VAULT LEVEL [CACHE_DIR] | scrub VAULT LEVEL [CACHE_DIR]\n  Working copies (Windows requires v3 and local NTFS workspace/state; repository may be SMB 3 UNC): bind VAULT ROOT PROJECT STATE [POLICY.json] | bind-base STATE REVISION | sync STATE | status STATE | hydrate STATE REVISION | hydrate-plan STATE REVISION | evict-plan STATE | recover STATE | abort-sync STATE\n  universal-vault init-strict VAULT\n  universal-vault workspace-add VAULT ID ROOT LEVEL\n  universal-vault project-add VAULT WORKSPACE PROJECT inherit|LEVEL PATH...\n  universal-vault init VAULT\n  universal-vault archive VAULT WORKSPACE PROJECT PATH...\n  universal-vault verify VAULT REVISION\n  universal-vault restore VAULT REVISION OUTPUT_PARENT",
         )),
     }
     Ok(())

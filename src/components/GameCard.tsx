@@ -19,7 +19,7 @@ function ssdBadgeClass(driveLetter: string): string {
 
 type PickerMode = "copy" | "autoupdate" | "vault";
 
-export function GameCard({ game }: GameCardProps) {
+export function GameCard({ game, compact = false }: GameCardProps & { compact?: boolean }) {
   const {
     startCopy,
     pushToVault,
@@ -210,11 +210,12 @@ export function GameCard({ game }: GameCardProps) {
   return (
     <div
       className={clsx(
-        "group relative rounded-md bg-neutral-900 border border-neutral-800 flex flex-col",
+        "group relative flex flex-col",
+        compact ? "workbench-game-actions" : "rounded-md bg-neutral-900 border border-neutral-800",
         disabled && "opacity-50",
       )}
     >
-      <div className="aspect-[2/3] bg-neutral-800 relative overflow-hidden rounded-t-md">
+      {!compact && <div className="aspect-[2/3] bg-neutral-800 relative overflow-hidden rounded-t-md">
         {game.coverUrl && !imgFailed ? (
           <img
             src={game.coverUrl}
@@ -261,9 +262,10 @@ export function GameCard({ game }: GameCardProps) {
             </span>
           )}
         </div>
-      </div>
+      </div>}
 
       <div className="p-2 flex-1 flex flex-col gap-1">
+        {!compact && <>
         <div className="text-xs font-medium truncate" title={game.title}>
           {game.title}
         </div>
@@ -317,7 +319,9 @@ export function GameCard({ game }: GameCardProps) {
               )}
         </div>
 
-        <div className="mt-auto pt-2 flex items-center gap-1">
+        </>}
+
+        <div className="mt-auto pt-2 flex flex-wrap items-center gap-1">
           {isLocalOnly ? (
             // Local-only game: primary action is to back up into a vault.
             <>

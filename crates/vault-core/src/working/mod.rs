@@ -1,13 +1,19 @@
 //! Single-client working copies. Repository objects remain immutable.
+#[cfg(target_os = "linux")]
 mod cache;
+#[cfg(all(test, windows))]
+mod eviction_vm;
+#[cfg(all(test, windows))]
+mod eviction_windows;
 mod policy;
+#[cfg_attr(windows, path = "windows_tree.rs")]
 mod tree;
 use super::*;
 use policy::{Mode, Policy};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::os::unix::fs::DirBuilderExt;
 
 type Inventory = BTreeMap<String, Entry>;
+const LOCAL_ENVELOPE_LIMIT: u64 = 256 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Binding {
@@ -31,11 +37,142 @@ struct State {
     journal: Option<Operation>,
 }
 
+/// Last committed local state, plus any pending journal marker.
+#[derive(Serialize)]
+pub struct WorkingCopySummary {
+    pub state_dir: PathBuf,
+    pub vault: PathBuf,
+    pub root: PathBuf,
+    pub project: String,
+    pub paths: Vec<String>,
+    pub policy: Option<PathBuf>,
+    pub base: Option<String>,
+    pub hydration: String,
+    pub recovery_required: bool,
+    pub can_abandon_sync: bool,
+}
+
+#[derive(Serialize)]
+pub struct CopyReport {
+    pub base: Option<String>,
+    pub changes: BTreeMap<String, String>,
+    pub eligible_after_qualification: Vec<String>,
+    pub execution_enabled: bool,
+    pub dry_run: bool,
+    pub unmaterialized: BTreeSet<String>,
+    pub dirty: bool,
+    pub hydration: String,
+    pub index_generation: String,
+}
+
+/// Qualify candidates against the current tree and archive. No working
+/// files are modified. The engine can refresh local cache/state metadata.
+pub fn plan_eviction(state: &Path) -> io::Result<CopyReport> {
+    cancellation::checkpoint()?;
+    let mut copy = Copy::open(state)?;
+    let _writer = copy.vault.writer_lock()?;
+    if copy.state.journal.is_some() {
+        return Err(invalid("interrupted operation: run recover"));
+    }
+    copy.report(true)
+}
+
+/// Hydration decisions from the same three-way comparison used for installation.
+#[derive(Debug, Serialize)]
+pub struct HydrationPreview {
+    pub revision: String,
+    pub additions: usize,
+    pub conflicts: usize,
+    pub replacements_or_removals: usize,
+    pub left_unmaterialized: usize,
+    pub conflict_paths: Vec<String>,
+    pub replacement_paths: Vec<String>,
+}
+
+pub fn preview_hydration(state: &Path, revision: &str) -> io::Result<HydrationPreview> {
+    cancellation::checkpoint()?;
+    let copy = Copy::open(state)?;
+    let _writer = copy.vault.writer_lock()?;
+    if copy.state.journal.is_some() {
+        return Err(invalid("interrupted operation: run recover"));
+    }
+    let target = copy.manifest(revision)?.entries;
+    let base = copy.base()?;
+    let local = copy.scan()?;
+    let (index, _) = copy.cache()?;
+    references(&target, &index)?;
+    let plan = copy.hydration_changes(&base, &local, &target)?;
+    if plan.conflicts.is_empty() && plan.replacements.is_empty() {
+        copy.check_hydration_destinations(&plan.additions)?;
+    }
+    Ok(HydrationPreview {
+        revision: revision.to_owned(),
+        additions: plan.additions.len(),
+        conflicts: plan.conflicts.len(),
+        replacements_or_removals: plan.replacements.len(),
+        left_unmaterialized: plan.absent.len(),
+        conflict_paths: plan.conflicts.into_iter().take(30).cloned().collect(),
+        replacement_paths: plan.replacements.into_iter().take(30).cloned().collect(),
+    })
+}
+
+struct HydrationChanges<'a> {
+    additions: Vec<&'a String>,
+    conflicts: Vec<&'a String>,
+    replacements: Vec<&'a String>,
+    absent: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct SavedSummary {
+    base: Option<String>,
+    hydration: String,
+    journal: Option<Operation>,
+}
+
+/// Inspect the local state without scanning the worktree or contacting the vault.
+/// The saved base and hydration can lag actual files until the next operation.
+pub fn inspect(path: &Path) -> io::Result<WorkingCopySummary> {
+    let state_dir = directory(path)?;
+    local_mount(&state_dir)?;
+    let binding: Binding = read_checked(&state_dir.join("binding"))?;
+    let state: SavedSummary = read_checked(&state_dir.join("state"))?;
+    validate_project(&binding.project)?;
+    validate_component(&binding.project)?;
+    Ok(WorkingCopySummary {
+        state_dir,
+        vault: binding.vault,
+        root: binding.root,
+        project: binding.project,
+        paths: binding.paths,
+        policy: binding.policy,
+        base: state.base,
+        hydration: state.hydration,
+        recovery_required: state.journal.is_some(),
+        can_abandon_sync: state.journal == Some(Operation::Sync),
+    })
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum Operation {
     Sync,
     Publish(String),
     Hydrate(String),
+    Evict(EvictionIntent),
+    Purge(EvictionIntent),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvictionIntent {
+    path: String,
+    revision: String,
+    token: String,
+    volume: u64,
+    file: [u8; 16],
+    source_parent: [u8; 16],
+    quarantine_parent: [u8; 16],
+    content: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,27 +186,43 @@ fn write_checked<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| invalid("missing state directory"))?;
-    let json = serde_json::to_string(value)?;
+    let mut buffer = BoundedWriter {
+        inner: Vec::new(),
+        remaining: LOCAL_ENVELOPE_LIMIT,
+    };
+    serde_json::to_writer(&mut buffer, value)?;
+    let json =
+        String::from_utf8(buffer.inner).map_err(|_| invalid("invalid state serialization"))?;
     let checksum = blake3::hash(json.as_bytes()).to_hex().to_string();
     let mut temp = NamedTempFile::new_in(dir)?;
     serde_json::to_writer(
-        &mut temp,
+        BoundedWriter {
+            inner: &mut temp,
+            remaining: LOCAL_ENVELOPE_LIMIT,
+        },
         &Envelope {
             version: 1,
             json,
             checksum,
         },
     )?;
-    temp.as_file().sync_all()?;
+    progress::measure(Stage::LocalFlush, 0, || temp.as_file().sync_all())?;
     #[cfg(test)]
     crate::fault::at("local-state")?;
-    temp.persist(path).map_err(|e| e.error)?;
-    sync_directory(dir)
+    progress::measure(Stage::LocalMetadata, 0, || {
+        temp.persist(path).map(drop).map_err(|e| e.error)
+    })?;
+    progress::measure(Stage::LocalFlush, 0, || sync_directory(dir))
 }
 
 fn read_checked<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     regular_file(path)?;
-    let envelope: Envelope = serde_json::from_reader(File::open(path)?)?;
+    let file = File::open(path)?;
+    if file.metadata()?.len() > LOCAL_ENVELOPE_LIMIT {
+        return Err(invalid("local state exceeds envelope capacity"));
+    }
+    let envelope: Envelope =
+        serde_json::from_reader(io::BufReader::new(file.take(LOCAL_ENVELOPE_LIMIT)))?;
     if envelope.version != 1
         || blake3::hash(envelope.json.as_bytes()).to_hex().as_str() != envelope.checksum
     {
@@ -78,6 +231,7 @@ fn read_checked<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     Ok(serde_json::from_str(&envelope.json)?)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn local_mount(path: &Path) -> io::Result<()> {
     // Whitelist local Linux filesystems with inode change timestamps.
     let magic = rustix::fs::fstatfs(File::open(path)?)?.f_type as u32;
@@ -92,6 +246,7 @@ pub(super) fn local_mount(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn repository_mount(vault: &Vault) -> io::Result<()> {
     // v3 refresh uses the published repository generation, independent of
     // remote inode timestamps. Client state and working files remain local.
@@ -100,6 +255,19 @@ fn repository_mount(vault: &Vault) -> io::Result<()> {
         return Ok(());
     }
     local_mount(&vault.root)
+}
+
+#[cfg(windows)]
+use tree::local_mount;
+
+#[cfg(windows)]
+fn repository_mount(vault: &Vault) -> io::Result<()> {
+    if !vault.indexed {
+        return Err(invalid(
+            "Windows working copies require an indexed (v3) repository",
+        ));
+    }
+    tree::repository_mount(&vault.root)
 }
 
 pub fn bind(
@@ -113,7 +281,7 @@ pub fn bind(
     validate_component(project)?;
     let vault = Vault::open(vault)?;
     if !vault.strict {
-        return Err(invalid("working copies require version 2"));
+        return Err(invalid("working copies require a strict-format repository"));
     }
     let root = directory(root)?;
     let registration: ownership::Project =
@@ -149,18 +317,24 @@ pub fn bind(
         policy,
     };
     Policy::load(&binding, &registration.workspace)?;
-    fs::DirBuilder::new().mode(0o700).create(&state)?;
-    fs::create_dir(state.join("index"))?;
-    File::create_new(state.join("lock"))?.sync_all()?;
+    // Build the checksummed pair and lock in a sibling directory. A failed
+    // bind leaves the requested destination free for a safe retry.
+    let mut staged = Builder::new().prefix(".vault-bind-").tempdir_in(&parent)?;
+    fs::create_dir(staged.path().join("index"))?;
+    File::create_new(staged.path().join("lock"))?.sync_all()?;
     write_checked(
-        &state.join("state"),
+        &staged.path().join("state"),
         &State {
             hydration: "unknown".into(),
             dirty: true,
             ..Default::default()
         },
     )?;
-    write_checked(&state.join("binding"), &binding)?;
+    write_checked(&staged.path().join("binding"), &binding)?;
+    #[cfg(test)]
+    crate::fault::at("bind-before-publish")?;
+    publish_new_directory(staged.path(), &state)?;
+    staged.disable_cleanup(true);
     sync_directory(&parent)
 }
 
@@ -170,18 +344,45 @@ struct Copy {
     vault: Vault,
     state: State,
     profile: Profile,
-    root: File,
+    root: tree::Root,
     policy: Policy,
     _lock: WriterLock,
 }
 
+fn lock_state(path: &Path) -> io::Result<(PathBuf, WriterLock)> {
+    let dir = directory(path)?;
+    local_mount(&dir)?;
+    regular_file(&dir.join("lock"))?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)?;
+    Ok((dir, WriterLock(lock)))
+}
+
+fn abort_sync(path: &Path) -> io::Result<String> {
+    let (dir, _lock) = lock_state(path)?;
+    let _: Binding = read_checked(&dir.join("binding"))?;
+    let mut state: State = read_checked(&dir.join("state"))?;
+    match state.journal {
+        None => Ok("idle".into()),
+        Some(Operation::Sync) => {
+            state.journal = None;
+            state.journal_policy = None;
+            state.dirty = true;
+            write_checked(&dir.join("state"), &state)?;
+            Ok("aborted".into())
+        }
+        Some(_) => Err(invalid(
+            "operation may already have published data; run recover",
+        )),
+    }
+}
+
 impl Copy {
     fn open(path: &Path) -> io::Result<Self> {
-        let dir = directory(path)?;
-        local_mount(&dir)?;
-        regular_file(&dir.join("lock"))?;
-        let lock = File::open(dir.join("lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock)?;
+        let (dir, lock) = progress::measure(Stage::LocalMetadata, 0, || lock_state(path))?;
         let binding: Binding = read_checked(&dir.join("binding"))?;
         validate_project(&binding.project)?;
         let vault = Vault::open(&binding.vault)?;
@@ -195,8 +396,10 @@ impl Copy {
         disjoint(&dir, &root)?;
         disjoint(&dir, &vault.root)?;
         local_mount(&root)?;
-        repository_mount(&vault)?;
-        let profile = vault.project_profile(&root, &binding.project, &binding.paths)?;
+        progress::measure(Stage::VaultMetadata, 0, || repository_mount(&vault))?;
+        let profile = progress::measure(Stage::VaultMetadata, 0, || {
+            vault.project_profile(&root, &binding.project, &binding.paths)
+        })?;
         for p in &binding.paths {
             validate_path(p)?;
         }
@@ -209,10 +412,10 @@ impl Copy {
             binding,
             vault,
             state,
-            root: File::open(root)?,
+            root: tree::open_root(&root)?,
             profile,
             policy,
-            _lock: WriterLock(lock),
+            _lock: lock,
         })
     }
     fn save(&self) -> io::Result<()> {
@@ -244,14 +447,7 @@ impl Copy {
             .map(Option::unwrap_or_default)
     }
     fn scan(&self) -> io::Result<Inventory> {
-        tree::scan(
-            &self.root,
-            &self.binding.paths,
-            &self.policy,
-            None,
-            None,
-            |_, _| Ok(()),
-        )
+        tree::scan(&self.root, &self.binding.paths, &self.policy, |_, _| Ok(()))
     }
     fn cache(&self) -> io::Result<(Index, String)> {
         if self.vault.indexed {
@@ -259,11 +455,16 @@ impl Copy {
                 crate::catalog::load(&self.vault, self.profile, Some(&self.dir.join("index")))?;
             return Ok((index, stats.head_id));
         }
-        cache::load(
+        #[cfg(target_os = "linux")]
+        return cache::load(
             &self.dir,
             &self.vault.packs(Some(self.profile))?,
             self.profile,
-        )
+        );
+        #[cfg(windows)]
+        Err(invalid(
+            "Windows working copies require an indexed (v3) repository",
+        ))
     }
     fn finish(
         &mut self,
@@ -299,26 +500,42 @@ impl Copy {
         let (index, gen) = self.cache()?;
         let base = self.base()?;
         references(&base, &index)?;
+        #[cfg(target_os = "linux")]
         let packs = self.vault.packs(Some(self.profile))?;
-        let mut pack = Pack::new(&self.vault.root.join("staging"), Some(self.profile))?;
-        let mut new = HashSet::new();
-        let witnesses: tree::Witnesses =
-            read_checked(&self.dir.join("file-cache")).unwrap_or_default();
+        let mut pack = PackSet::new(
+            &self.vault,
+            Some(self.profile),
+            self.vault.indexed.then_some(gen.as_str()),
+            index.len(),
+        )?;
+        let mut store_chunk = |hash: blake3::Hash, bytes: &[u8]| {
+            if !index.contains_key(&hash) {
+                pack.append(hash, bytes)?;
+            }
+            Ok(())
+        };
+        #[cfg(target_os = "linux")]
+        let witnesses = read_checked(&self.dir.join("file-cache")).unwrap_or_default();
+        // tmpfs can assign the same ctime to consecutive same-size writes.
+        // Skip local witnesses there and hash both inventories.
+        #[cfg(target_os = "linux")]
+        let reuse = (rustix::fs::fstatfs(&self.root)?.f_type as u32 != 0x01021994)
+            .then_some((&witnesses, &base));
+        #[cfg(target_os = "linux")]
+        let local = tree::scan_with_witnesses(
+            &self.root,
+            &self.binding.paths,
+            &self.policy,
+            reuse,
+            None,
+            &mut store_chunk,
+        )?;
+        #[cfg(windows)]
         let local = tree::scan(
             &self.root,
             &self.binding.paths,
             &self.policy,
-            Some((&witnesses, &base)),
-            None,
-            |id, bytes| {
-                if !index.contains_key(id) && new.insert(id.to_owned()) {
-                    pack.append(
-                        blake3::Hash::from_hex(id).map_err(|_| invalid("invalid chunk"))?,
-                        bytes,
-                    )?;
-                }
-                Ok(())
-            },
+            &mut store_chunk,
         )?;
         let mut entries = local.clone();
         for p in &self.state.absent {
@@ -335,18 +552,17 @@ impl Copy {
             entries,
         };
         validate_manifest(&manifest)?;
-        let bytes = serde_json::to_vec(&manifest)?;
+        let bytes = manifest_bytes(&manifest)?;
         if manifest.entries.is_empty() && !self.vault.indexed {
             let old = blake3::hash(&bytes).to_hex().to_string();
             self.vault
                 .manifest(&old)
                 .map_err(|_| invalid("new empty revisions require an indexed (v3) repository"))?;
         }
-        if bytes.len() as u64 > MANIFEST_LIMIT {
-            return Err(invalid("manifest too large"));
-        }
+        #[cfg(target_os = "linux")]
         let mut verified = tree::Witnesses::new();
-        let confirmed = tree::scan(
+        #[cfg(target_os = "linux")]
+        let confirmed = tree::scan_with_witnesses(
             &self.root,
             &self.binding.paths,
             &self.policy,
@@ -354,38 +570,57 @@ impl Copy {
             Some(&mut verified),
             |_, _| Ok(()),
         )?;
-        if confirmed != local || (!self.vault.indexed && cache::generation(&packs)? != gen) {
+        #[cfg(windows)]
+        let confirmed = self.scan()?;
+        if confirmed != local {
+            return Err(invalid("source changed during sync"));
+        }
+        #[cfg(target_os = "linux")]
+        if !self.vault.indexed && cache::generation(&packs)? != gen {
             return Err(invalid("source or domain changed during sync"));
         }
+        #[cfg(target_os = "linux")]
         write_checked(&self.dir.join("file-cache"), &verified)?;
-        self.vault.publish_pack(
-            pack,
-            Some(self.profile),
-            self.vault.indexed.then_some(gen.as_str()),
-        )?;
+        pack.finish()?;
+        drop(index);
         let (index, gen) = self.cache()?;
         references(&manifest.entries, &index)?;
         let revision = blake3::hash(&bytes).to_hex().to_string();
         // Keep the exact intended bytes before exposing the immutable revision.
         write_checked(&self.dir.join("prepared"), &manifest)?;
-        self.state.generation = gen;
+        self.state.generation = gen.clone();
         self.state.journal = Some(Operation::Publish(revision.clone()));
         self.save()?;
-        self.publish(&revision)
+        drop(index);
+        self.publish_checked(&revision, &manifest, &bytes, gen)
     }
 
     fn publish(&mut self, id: &str) -> io::Result<String> {
         let m: Manifest = read_checked(&self.dir.join("prepared"))?;
-        let bytes = serde_json::to_vec(&m)?;
+        let bytes = manifest_bytes(&m)?;
         if blake3::hash(&bytes).to_hex().as_str() != id {
             return Err(invalid("prepared revision mismatch"));
         }
         let (index, gen) = self.cache()?;
         references(&m.entries, &index)?;
+        drop(index);
+        self.publish_checked(id, &m, &bytes, gen)
+    }
+
+    fn publish_checked(
+        &mut self,
+        id: &str,
+        manifest: &Manifest,
+        bytes: &[u8],
+        generation: String,
+    ) -> io::Result<String> {
+        if self.vault.indexed {
+            catalog::current(&self.vault.root, &generation)?;
+        }
         let path = self.vault.manifest_path(id)?;
         #[cfg(test)]
         crate::fault::at("manifest-publish")?;
-        match publish_bytes(&path, &bytes, &self.vault.root.join("staging")) {
+        match publish_bytes(&path, bytes, &self.vault.root.join("staging")) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 self.manifest(id)?;
@@ -399,26 +634,80 @@ impl Copy {
             .state
             .absent
             .iter()
-            .filter(|p| m.entries.contains_key(*p) && !local.contains_key(*p))
+            .filter(|p| manifest.entries.contains_key(*p) && !local.contains_key(*p))
             .cloned()
             .collect();
-        let changes = changes(&self.base()?, &m.entries);
-        self.finish(id, local, absent, gen)?;
+        let changes = changes(&self.base()?, &manifest.entries);
+        self.finish(id, local, absent, generation)?;
         Ok(serde_json::json!({"revision":id,"changes":changes}).to_string())
     }
 
-    fn hydrate(&mut self, id: &str) -> io::Result<String> {
-        let target = self.manifest(id)?.entries;
+    fn report(&mut self, verify_packs: bool) -> io::Result<CopyReport> {
+        if self.vault.indexed && verify_packs {
+            if let Some(id) = &self.state.base {
+                self.vault.verify(id)?;
+            }
+        }
         let base = self.base()?;
         let local = self.scan()?;
         let (index, gen) = self.cache()?;
-        references(&target, &index)?;
+        references(&base, &index)?;
+        let mut changes = changes(&base, &local);
+        for p in &self.state.absent {
+            if !local.contains_key(p) {
+                changes.insert(p.clone(), "unmaterialized".into());
+            }
+        }
+        #[cfg(test)]
+        tests::interrupt("evict-plan")?;
+        self.state.dirty = self.state.base.is_none()
+            || local.iter().any(|(p, e)| base.get(p) != Some(e))
+            || base.keys().any(|p| {
+                !local.contains_key(p)
+                    && !self.state.absent.contains(p)
+                    && !self.policy.mode(p).excluded()
+            });
+        let candidates: Vec<_> = local
+            .iter()
+            .filter(|(p, e)| {
+                !self.state.dirty
+                    && self.state.absent.is_empty()
+                    && matches!(e, Entry::File { .. })
+                    && self.policy.mode(p) == Mode::Managed
+                    && base.get(*p) == Some(*e)
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
+
+        self.state.inventory = local;
+        self.state.generation = gen.clone();
+        self.save()?;
+        Ok(CopyReport {
+            base: self.state.base.clone(),
+            changes,
+            eligible_after_qualification: candidates,
+            execution_enabled: false,
+            dry_run: true,
+            unmaterialized: self.state.absent.clone(),
+            dirty: self.state.dirty,
+            hydration: self.state.hydration.clone(),
+            index_generation: gen,
+        })
+    }
+
+    fn hydration_changes<'a>(
+        &self,
+        base: &'a Inventory,
+        local: &Inventory,
+        target: &'a Inventory,
+    ) -> io::Result<HydrationChanges<'a>> {
         let mut additions = Vec::new();
         let mut conflicts = Vec::new();
         let mut replacements = Vec::new();
         let mut absent = BTreeSet::new();
         let names: BTreeSet<_> = base.keys().chain(target.keys()).collect();
         for path in names {
+            cancellation::checkpoint()?;
             let mode = self.policy.mode(path);
             let old = base.get(path);
             let here = local.get(path);
@@ -448,19 +737,47 @@ impl Copy {
                 }
             }
         }
+        Ok(HydrationChanges {
+            additions,
+            conflicts,
+            replacements,
+            absent,
+        })
+    }
+
+    fn check_hydration_destinations(&self, additions: &[&String]) -> io::Result<()> {
+        for path in additions {
+            cancellation::checkpoint()?;
+            tree::check_destination(&self.root, path)?;
+        }
+        Ok(())
+    }
+
+    fn hydrate(&mut self, id: &str) -> io::Result<String> {
+        let target = self.manifest(id)?.entries;
+        let base = self.base()?;
+        let local = self.scan()?;
+        let (index, gen) = self.cache()?;
+        references(&target, &index)?;
+        let HydrationChanges {
+            additions,
+            conflicts,
+            replacements,
+            absent,
+        } = self.hydration_changes(&base, &local, &target)?;
         if !conflicts.is_empty() || !replacements.is_empty() {
             return Err(invalid(format!("hydration conflicts: {conflicts:?}; clean changes requiring replacement or removal: {replacements:?}")));
         }
-        for path in &additions {
-            tree::check_destination(&self.root, path)?;
-        }
+        self.check_hydration_destinations(&additions)?;
         self.state.journal_policy = Some(self.policy.fingerprint()?);
         self.state.journal = Some(Operation::Hydrate(id.into()));
         self.save()?;
+        let mut reader = format::PackReader::default();
         for &path in &additions {
-            tree::install(&self.root, path, &target[path], &index)?;
+            tree::install(&self.root, path, &target[path], &index, &mut reader)?;
             #[cfg(test)]
             if matches!(target[path], Entry::File { .. }) {
+                crate::fault::at("hydration-installed")?;
                 tests::interrupt("after-install")?;
             }
         }
@@ -508,6 +825,10 @@ fn changes(old: &Inventory, new: &Inventory) -> BTreeMap<String, String> {
 }
 
 pub fn run(action: &str, state: &Path, revision: Option<&str>) -> io::Result<String> {
+    crate::cancellation::checkpoint()?;
+    if action == "abort-sync" {
+        return abort_sync(state);
+    }
     let mut copy = Copy::open(state)?;
     let _writer = copy.vault.writer_lock()?;
     let pending = copy.state.journal.clone();
@@ -519,6 +840,9 @@ pub fn run(action: &str, state: &Path, revision: Option<&str>) -> io::Result<Str
             Some(Operation::Sync) => copy.sync(),
             Some(Operation::Publish(id)) => copy.publish(&id),
             Some(Operation::Hydrate(id)) => copy.hydrate(&id),
+            Some(Operation::Evict(_) | Operation::Purge(_)) => Err(invalid(
+                "eviction recovery requires the qualification backend",
+            )),
             None => Ok("idle".into()),
         };
     }
@@ -557,55 +881,14 @@ pub fn run(action: &str, state: &Path, revision: Option<&str>) -> io::Result<Str
         }
         "sync" => copy.sync(),
         "hydrate" => copy.hydrate(revision.ok_or_else(|| invalid("revision required"))?),
-        "status" | "evict-plan" => {
-            if copy.vault.indexed && action == "evict-plan" {
-                if let Some(id) = &copy.state.base {
-                    copy.vault.verify(id)?;
-                }
-            }
-            let base = copy.base()?;
-            let local = copy.scan()?;
-            let (index, gen) = copy.cache()?;
-            references(&base, &index)?;
-            let mut changes = changes(&base, &local);
-            for p in &copy.state.absent {
-                if !local.contains_key(p) {
-                    changes.insert(p.clone(), "unmaterialized".into());
-                }
-            }
-            #[cfg(test)]
-            tests::interrupt("evict-plan")?;
-            copy.state.dirty = copy.state.base.is_none()
-                || local.iter().any(|(p, e)| base.get(p) != Some(e))
-                || base.keys().any(|p| {
-                    !local.contains_key(p)
-                        && !copy.state.absent.contains(p)
-                        && !copy.policy.mode(p).excluded()
-                });
-            let candidates: Vec<_> = local
-                .iter()
-                .filter(|(p, e)| {
-                    !copy.state.dirty
-                        && copy.state.absent.is_empty()
-                        && matches!(e, Entry::File { .. })
-                        && copy.policy.mode(p) == Mode::Managed
-                        && base.get(*p) == Some(*e)
-                })
-                .map(|(p, _)| p)
-                .collect();
-            let report = serde_json::json!({
-                "base":copy.state.base,"changes":changes,"eligible_after_qualification":candidates,
-                "execution_enabled":false,"dry_run":true,"unmaterialized":copy.state.absent,
-                "dirty":copy.state.dirty,"hydration":copy.state.hydration,"index_generation":gen
-            });
-            copy.state.inventory = local;
-            copy.state.generation = gen;
-            copy.save()?;
-            Ok(report.to_string())
-        }
+        "status" | "evict-plan" => Ok(serde_json::to_string(
+            &copy.report(action == "evict-plan")?,
+        )?),
         _ => Err(invalid("unknown working copy operation")),
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, windows))]
+mod windows_unc_test;

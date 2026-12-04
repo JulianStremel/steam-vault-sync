@@ -4,10 +4,12 @@ import type { AppSettings } from "@/types";
 
 interface SettingsProps {
   settings: AppSettings;
+  embedded?: boolean;
+  integrationOnly?: boolean;
   onChange: (next: AppSettings) => void | Promise<void>;
 }
 
-export function Settings({ settings, onChange }: SettingsProps) {
+export function Settings({ settings, onChange, embedded = false, integrationOnly = false }: SettingsProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
 
@@ -31,8 +33,8 @@ export function Settings({ settings, onChange }: SettingsProps) {
   };
 
   return (
-    <div className="flex-1 overflow-auto p-6">
-      <h1 className="text-lg font-semibold mb-4">Settings</h1>
+    <div className="workbench-settings flex-1 overflow-auto p-6">
+      {!embedded && <h1 className="text-lg font-semibold mb-4">Settings</h1>}
 
       <div className="max-w-xl space-y-5">
         <Field label="SSD Vault drive letter">
@@ -62,7 +64,7 @@ export function Settings({ settings, onChange }: SettingsProps) {
           </div>
         </Field>
 
-        <Field label="Theme">
+        {!integrationOnly && <Field label="Theme">
           <select
             value={draft.theme}
             onChange={(e) =>
@@ -74,7 +76,7 @@ export function Settings({ settings, onChange }: SettingsProps) {
             <option value="light">Light</option>
             <option value="dark">Dark</option>
           </select>
-        </Field>
+        </Field>}
 
         <div className="pt-2">
           <button className="btn-primary" onClick={save} disabled={saving}>

@@ -2,7 +2,7 @@
   "name": "steam-vault-sync",
   "private": true,
   "version": "0.3.0",
-  "description": "Manage your Steam game vault across external SSDs",
+  "description": "Manage project working copies and versioned vault repositories",
   "author": "Leandro Sanchez <leandrorsanchez@gmail.com>",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -13,6 +13,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:core": "tsc && vite build --mode core",
     "preview": "vite preview",
     "tauri": "tauri"
   },

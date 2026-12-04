@@ -18,6 +18,44 @@ pub(super) struct Project {
     pub(super) paths: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct RepositoryCatalog {
+    pub format_version: u32,
+    pub workspaces: Vec<WorkspaceRegistration>,
+    pub projects: Vec<ProjectRegistration>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceRegistration {
+    pub id: String,
+    pub profile: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectRegistration {
+    pub id: String,
+    pub workspace: String,
+    pub profile: String,
+    pub paths: Vec<String>,
+}
+
+fn registrations<T: DeserializeOwned>(dir: &Path) -> io::Result<Vec<(String, T)>> {
+    let dir = directory(dir)?;
+    let mut result = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let id = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("registration id is not UTF-8"))?;
+        validate_project(&id)?;
+        validate_component(&id)?;
+        result.push((id, read_record(&entry.path())?));
+    }
+    result.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(result)
+}
+
 fn root_chain(root: &Path) -> io::Result<Vec<String>> {
     root.ancestors()
         .map(|path| {
@@ -50,6 +88,56 @@ fn overlaps(left: &str, right: &str) -> bool {
 }
 
 impl Vault {
+    /// Lists immutable registrations using metadata only.
+    pub fn project_catalog(&self) -> io::Result<RepositoryCatalog> {
+        let format_version = if self.indexed {
+            3
+        } else if self.strict {
+            2
+        } else {
+            1
+        };
+        let mut catalog = RepositoryCatalog {
+            format_version,
+            workspaces: Vec::new(),
+            projects: Vec::new(),
+        };
+        if !self.strict {
+            return Ok(catalog);
+        }
+        let projects = registrations::<Project>(&self.root.join("projects"))?;
+        let owners: BTreeMap<_, Workspace> = registrations(&self.root.join("workspaces"))?
+            .into_iter()
+            .collect();
+        for (id, project) in projects {
+            let owner = owners
+                .get(&project.workspace)
+                .ok_or_else(|| invalid("project workspace registration missing"))?;
+            if project.paths.is_empty() {
+                return Err(invalid("project needs a path"));
+            }
+            for path in &project.paths {
+                validate_path(path)?;
+            }
+            catalog.projects.push(ProjectRegistration {
+                id,
+                workspace: project.workspace,
+                profile: project
+                    .override_profile
+                    .unwrap_or_else(|| owner.primary_profile.clone()),
+                paths: project.paths,
+            });
+        }
+        catalog.workspaces = owners
+            .into_iter()
+            .map(|(id, owner)| WorkspaceRegistration {
+                id,
+                profile: owner.primary_profile,
+            })
+            .collect();
+        Ok(catalog)
+    }
+
     fn catalog_lock(&self) -> io::Result<WriterLock> {
         if !self.strict {
             return Err(invalid("registration requires a new strict-format vault"));
@@ -171,5 +259,39 @@ impl Vault {
                 .as_ref()
                 .unwrap_or(&owner.primary_profile),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_lists_registrations_without_reading_worktrees() {
+        let f = tempfile::tempdir().unwrap();
+        let root = f.path().join("work");
+        fs::create_dir(&root).unwrap();
+        let indexed = Vault::init_indexed(&f.path().join("indexed")).unwrap();
+        indexed.add_workspace("workspace", &root, 1).unwrap();
+        indexed
+            .add_project("second", "workspace", None, &["source".into()])
+            .unwrap();
+        indexed
+            .add_project("first", "workspace", Some(9), &["docs".into()])
+            .unwrap();
+        fs::remove_dir(&root).unwrap();
+        let catalog = indexed.project_catalog().unwrap();
+        assert_eq!(catalog.format_version, 3);
+        assert_eq!(catalog.workspaces[0].id, "workspace");
+        assert_eq!(catalog.projects[0].id, "first");
+        assert_eq!(catalog.projects[1].id, "second");
+        assert_ne!(catalog.projects[0].profile, catalog.projects[1].profile);
+        assert_eq!(catalog.projects[1].profile, catalog.workspaces[0].profile);
+        assert_eq!(catalog.projects[0].paths, ["docs"]);
+        let legacy = Vault::init(&f.path().join("legacy")).unwrap();
+        let catalog = legacy.project_catalog().unwrap();
+        assert_eq!(catalog.format_version, 1);
+        assert!(catalog.workspaces.is_empty());
+        assert!(catalog.projects.is_empty());
     }
 }

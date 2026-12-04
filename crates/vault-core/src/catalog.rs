@@ -3,9 +3,12 @@
 use super::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{Seek, SeekFrom};
+use std::sync::Arc;
 use std::time::Instant;
 
 const MAX_OBJECT: u64 = 128 * 1024 * 1024;
+pub(super) const MAX_DOMAIN_RECORDS: usize = 4_000_000;
+const MAX_DOMAIN_PACKS: u64 = 131_072;
 const CHECKPOINT_INTERVAL: usize = 16;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -80,10 +83,16 @@ fn write_head(root: &Path, h: &Head) -> io::Result<()> {
     let mut f = NamedTempFile::new_in(root.join("staging"))?;
     f.write_all(blake3::hash(&data).as_bytes())?;
     f.write_all(&data)?;
-    f.as_file().sync_all()?;
+    progress::measure(Stage::VaultFlush, 0, || f.as_file().sync_all())?;
     #[cfg(test)]
     crate::fault::at("index-head")?;
-    f.persist(root.join("indexes/HEAD")).map_err(|e| e.error)?;
+    progress::measure(Stage::VaultMetadata, 0, || {
+        f.persist(root.join("indexes/HEAD"))
+            .map(drop)
+            .map_err(|e| e.error)
+    })?;
+    #[cfg(test)]
+    crate::fault::at("index-visible")?;
     sync_directory(&root.join("indexes"))
 }
 fn immutable(path: &Path, b: &[u8], staging: &Path) -> io::Result<()> {
@@ -169,48 +178,87 @@ pub(super) fn current(root: &Path, expected: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn commit(
-    vault: &Vault,
-    profile: Profile,
-    published: format::Published,
-    expected: &str,
-) -> io::Result<()> {
-    let domain = profile.hash().to_hex().to_string();
+pub(super) fn remaining_packs(root: &Path, profile: Profile, expected: &str) -> io::Result<u64> {
     let mut stats = Measurements::default();
-    let mut h = head(&vault.root, &mut stats)?;
+    let head = head(root, &mut stats)?;
     if stats.head_id != expected {
         return Err(invalid("repository index changed during publication"));
     }
-    let d = h
+    let domain = head
         .domains
-        .get_mut(&domain)
+        .get(profile.hash().to_hex().as_str())
         .ok_or_else(|| invalid("missing index domain"))?;
+    MAX_DOMAIN_PACKS
+        .checked_sub(domain.generation)
+        .ok_or_else(|| invalid("domain exceeds pack capacity"))
+}
+
+pub(super) fn stage_table(
+    root: &Path,
+    profile: Profile,
+    published: format::Published,
+) -> io::Result<String> {
     let table = Table {
         version: 1,
-        domain,
+        domain: profile.hash().to_hex().to_string(),
         pack: published.id,
         size: published.size,
         records: published.records.into_iter().collect(),
     };
-    let delta = store(&vault.root, &table)?;
-    d.deltas.push(delta);
-    if d.deltas.len() >= CHECKPOINT_INTERVAL {
-        let mut all: Vec<String> = object(&vault.root, &d.checkpoint, None, &mut stats)?;
-        all.append(&mut d.deltas);
-        d.checkpoint = store(&vault.root, &all)?;
+    store(root, &table)
+}
+
+pub(super) fn commit(
+    root: &Path,
+    profile: Profile,
+    expected: &str,
+    mut tables: Vec<String>,
+) -> io::Result<()> {
+    let mut stats = Measurements::default();
+    let mut h = head(root, &mut stats)?;
+    if stats.head_id != expected {
+        return Err(invalid("repository index changed during publication"));
     }
-    d.generation = d
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let d = h
+        .domains
+        .get_mut(profile.hash().to_hex().as_str())
+        .ok_or_else(|| invalid("missing index domain"))?;
+    let count = tables.len() as u64;
+    let generation = d
         .generation
-        .checked_add(1)
-        .ok_or_else(|| invalid("domain generation overflow"))?;
+        .checked_add(count)
+        .filter(|&n| n <= MAX_DOMAIN_PACKS)
+        .ok_or_else(|| invalid("domain exceeds pack capacity"))?;
+    d.deltas.append(&mut tables);
+    let checkpoint_len = d.deltas.len() / CHECKPOINT_INTERVAL * CHECKPOINT_INTERVAL;
+    if checkpoint_len != 0 {
+        let mut all: Vec<String> = object(root, &d.checkpoint, None, &mut stats)?;
+        all.extend(d.deltas.drain(..checkpoint_len));
+        d.checkpoint = store(root, &all)?;
+    }
+    d.generation = generation;
     h.generation = h
         .generation
-        .checked_add(1)
+        .checked_add(count)
         .ok_or_else(|| invalid("repository generation overflow"))?;
-    write_head(&vault.root, &h)
+    current(root, expected)?;
+    write_head(root, &h)
 }
 
 pub(super) fn load(
+    vault: &Vault,
+    profile: Profile,
+    cache: Option<&Path>,
+) -> io::Result<(Index, Measurements)> {
+    progress::measure(Stage::VaultMetadata, 0, || {
+        load_index(vault, profile, cache)
+    })
+}
+
+fn load_index(
     vault: &Vault,
     profile: Profile,
     cache: Option<&Path>,
@@ -253,6 +301,9 @@ pub(super) fn load(
         .domains
         .get(&id)
         .ok_or_else(|| invalid("missing domain index"))?;
+    if d.generation > MAX_DOMAIN_PACKS {
+        return Err(invalid("domain exceeds pack capacity"));
+    }
     let mut tables: Vec<String> = object(&vault.root, &d.checkpoint, cache, &mut stats)?;
     tables.extend(d.deltas.iter().cloned());
     if tables.len() as u64 != d.generation || d.generation > h.generation {
@@ -261,14 +312,14 @@ pub(super) fn load(
     let dir = vault.packs(Some(profile))?;
     let mut index = Index::new();
     for digest in tables {
+        crate::cancellation::checkpoint()?;
         let table: Table = object(&vault.root, &digest, cache, &mut stats)?;
         if table.version != 1 || table.domain != id {
             return Err(invalid("index domain/version mismatch"));
         }
         validate_id(&table.pack)?;
-        let path = dir.join(format!("{}.bin", table.pack));
-        regular_file(&path)?;
-        let mut file = File::open(&path)?;
+        let path = Arc::new(dir.join(format!("{}.bin", table.pack)));
+        let mut file = format::open_pack_metadata(&path)?;
         stats.pack_opens += 1;
         if file.metadata()?.len() != table.size
             || !(114..=format::PACK_LIMIT + 32).contains(&table.size)
@@ -286,6 +337,9 @@ pub(super) fn load(
             || blake3::Hash::from_bytes(footer).to_hex().as_str() != table.pack
         {
             return Err(invalid("indexed pack identity mismatch"));
+        }
+        if table.records.len() > MAX_DOMAIN_RECORDS - index.len() {
+            return Err(invalid("domain exceeds index entry capacity"));
         }
         let mut records: Vec<_> = table.records.into_iter().collect();
         records.sort_by_key(|(_, l)| l.offset);
@@ -306,7 +360,7 @@ pub(super) fn load(
                 return Err(invalid("record exceeds indexed pack"));
             }
             l.pack = path.clone();
-            if index.insert(key, l).is_some() {
+            if index.insert(format::chunk_id(&key)?, l).is_some() {
                 return Err(invalid("duplicate domain record"));
             }
         }
@@ -343,7 +397,7 @@ impl Read for HashReader {
 
 pub(super) fn scrub(index: &Index, stats: &mut Measurements) -> io::Result<()> {
     let start = Instant::now();
-    let mut packs = BTreeMap::<&Path, Vec<(&String, &format::Location)>>::new();
+    let mut packs = BTreeMap::<&Path, Vec<(&blake3::Hash, &format::Location)>>::new();
     for (id, location) in index {
         packs
             .entry(&location.pack)
@@ -351,8 +405,11 @@ pub(super) fn scrub(index: &Index, stats: &mut Measurements) -> io::Result<()> {
             .push((id, location));
     }
     for (path, mut records) in packs {
+        crate::cancellation::checkpoint()?;
+        let file = File::open(path)?;
+        progress::pack_access(progress::PackAccess::Verification);
         let mut reader = HashReader {
-            input: io::BufReader::with_capacity(256 * 1024, File::open(path)?),
+            input: io::BufReader::with_capacity(256 * 1024, file),
             hash: blake3::Hasher::new(),
         };
         let mut header = [0; 40];
@@ -363,10 +420,7 @@ pub(super) fn scrub(index: &Index, stats: &mut Measurements) -> io::Result<()> {
         for (id, l) in records {
             let mut record = [0; 41];
             reader.read_exact(&mut record)?;
-            if &record[..32]
-                != blake3::Hash::from_hex(id)
-                    .map_err(|_| invalid("invalid chunk ID"))?
-                    .as_bytes()
+            if &record[..32] != id.as_bytes()
                 || record[32..36] != l.raw.to_le_bytes()
                 || record[36..40] != l.stored.to_le_bytes()
                 || record[40] != l.codec
@@ -390,4 +444,86 @@ pub(super) fn scrub(index: &Index, stats: &mut Measurements) -> io::Result<()> {
     }
     stats.elapsed_us += start.elapsed().as_micros();
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "generates synthetic packs for index qualification"]
+fn index_scale_two_million() {
+    let parameter = |var, default| match std::env::var(var) {
+        Ok(value) => value.parse::<u64>().expect("benchmark count"),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(error) => panic!("invalid benchmark environment: {error}"),
+    };
+    let pack_count = parameter("UV_BENCH_PACKS", 2048);
+    let records_per_pack = parameter("UV_BENCH_RECORDS_PER_PACK", 1024);
+    assert!((1..=MAX_DOMAIN_PACKS).contains(&pack_count));
+    assert!((1..=65_536).contains(&records_per_pack));
+    let chunk_count = pack_count * records_per_pack;
+    assert!(chunk_count <= MAX_DOMAIN_RECORDS as u64);
+    let temp = tempfile::tempdir().unwrap();
+    let vault = Vault::init_indexed(&temp.path().join("vault")).unwrap();
+    let cache = temp.path().join("cache");
+    fs::create_dir(&cache).unwrap();
+    let profile = Profile::from_level(1).unwrap();
+    let packs = vault.packs(Some(profile)).unwrap();
+    let mut tables = Vec::new();
+    let mut initial = Measurements::default();
+    head(&vault.root, &mut initial).unwrap();
+    let empty = Arc::new(PathBuf::new());
+    for pack in 0..pack_count {
+        let mut bytes = b"UVPACK02".to_vec();
+        bytes.extend_from_slice(profile.hash().as_bytes());
+        let mut records = BTreeMap::new();
+        for n in 0..records_per_pack {
+            let raw = (pack * records_per_pack + n).to_le_bytes();
+            let hash = blake3::hash(&raw);
+            bytes.extend_from_slice(hash.as_bytes());
+            bytes.extend_from_slice(&8u32.to_le_bytes());
+            bytes.extend_from_slice(&8u32.to_le_bytes());
+            bytes.push(0);
+            records.insert(
+                hash.to_hex().to_string(),
+                format::Location {
+                    pack: empty.clone(),
+                    offset: bytes.len() as u64,
+                    raw: 8,
+                    stored: 8,
+                    codec: 0,
+                },
+            );
+            bytes.extend_from_slice(&raw);
+        }
+        let hash = blake3::hash(&bytes);
+        let id = hash.to_hex().to_string();
+        bytes.extend_from_slice(hash.as_bytes());
+        // Generated valid fixture records and checksums, outside the timed loads.
+        fs::write(packs.join(format!("{id}.bin")), &bytes).unwrap();
+        tables.push(
+            stage_table(
+                &vault.root,
+                profile,
+                format::Published {
+                    id,
+                    size: bytes.len() as u64,
+                    records,
+                },
+            )
+            .unwrap(),
+        );
+    }
+    commit(&vault.root, profile, &initial.head_id, tables).unwrap();
+    for mode in ["cold", "warm"] {
+        let (index, stats) = load(&vault, profile, Some(&cache)).unwrap();
+        assert_eq!(index.len() as u64, chunk_count);
+        assert_eq!(stats.pack_opens, pack_count);
+        assert_eq!(stats.payload_bytes_read, 0);
+        println!("{mode}: {}", serde_json::to_string(&stats).unwrap());
+        if mode == "warm" {
+            let mut verify = Measurements::default();
+            scrub(&index, &mut verify).unwrap();
+            assert_eq!(verify.payload_bytes_read, chunk_count * 8);
+            println!("scrub: {}", serde_json::to_string(&verify).unwrap());
+        }
+    }
 }

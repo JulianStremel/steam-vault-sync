@@ -6,13 +6,15 @@ interface SidebarProps {
   onRescan: () => void | Promise<void>;
   onOpenSettings: () => void;
   onOpenLibrary: () => void;
-  currentView: "library" | "settings";
+  onOpenTransfers: () => void;
+  currentView: "library" | "settings" | "transfers";
 }
 
 export function Sidebar({
   onRescan,
   onOpenSettings,
   onOpenLibrary,
+  onOpenTransfers,
   currentView,
 }: SidebarProps) {
   const ssds = useLibraryStore((s) => s.ssds);
@@ -190,6 +192,13 @@ export function Sidebar({
       </div>
 
       <div className="p-3 border-t border-neutral-800 space-y-1">
+        <button
+          className={item(currentView === "transfers")}
+          aria-current={currentView === "transfers" ? "page" : undefined}
+          onClick={onOpenTransfers}
+        >
+          Vault transfers
+        </button>
         <button className="btn-ghost w-full text-left" onClick={() => onRescan()}>
           Rescan drives
         </button>
