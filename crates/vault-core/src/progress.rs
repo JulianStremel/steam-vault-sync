@@ -180,6 +180,17 @@ pub(crate) fn pack_access(access: PackAccess) {
     });
 }
 
+/// Attribute successful metadata opens on the foreground thread or its
+/// scoped workers to the current operation's counters.
+pub(crate) fn metadata_pack_counter() -> impl Fn() + Send + Sync {
+    let tracker = OBSERVER.with(|slot| slot.borrow().clone());
+    move || {
+        if let Some(tracker) = &tracker {
+            tracker.lock().unwrap().pack_accesses.metadata_opens += 1;
+        }
+    }
+}
+
 pub(crate) fn enabled() -> bool {
     OBSERVER.with(|slot| slot.borrow().is_some())
 }

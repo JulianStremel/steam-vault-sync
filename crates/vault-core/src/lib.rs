@@ -810,6 +810,10 @@ fn observe_vault_transport(path: &Path) {
     if !progress::enabled() {
         return;
     }
+    progress::set_transport(vault_transport(path));
+}
+
+fn vault_transport(path: &Path) -> &'static str {
     #[cfg(windows)]
     let transport = {
         use std::path::{Component, Prefix};
@@ -847,7 +851,7 @@ fn observe_vault_transport(path: &Path) {
         let _ = path;
         "filesystem_path"
     };
-    progress::set_transport(transport);
+    transport
 }
 
 fn regular_file(path: &Path) -> io::Result<()> {

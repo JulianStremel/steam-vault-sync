@@ -163,3 +163,47 @@ Process working set (Windows) and sampled RSS (Linux, when using the portable dr
 An additional 100,000-entry index probe sampled Windows' system-wide cache counter with GetPerformanceInfo. The empty application-cache refresh used 38.9 MiB peak process working set while the host's system-cache counter went from 19,770,556,416 to 19,802,177,536 bytes. The subsequent warm refresh used 38.9 MiB peak process working set while the host counter changed by approximately 1.1 MiB. The host samples are observations of shared cache activity. They do not attribute any number of pages to the Vault process or establish a cold disk cache. [Windows memory counters](https://learn.microsoft.com/en-us/windows/win32/memory/memory-performance-information)
 
 The checked-in single-process retained-revision reproducer also passed. It measured 52.5 ms for the first page and 2.845 s inside the engine across all 50 page calls. These times omit independent CLI process startup, fixture generation and sampled revision verification. Host load and application/OS caches differed between runs, so the two timings are not a controlled speed comparison.
+
+## Bounded V3 refresh pack probes
+
+Cache-backed refreshes with at least 64 packs use two concurrent metadata probes on Linux CIFS and Windows UNC or mapped network paths. A batch holds at most 32 pack descriptors, with one scoped worker in addition to the calling thread. Tables are read and validated one at a time. Local paths, small indexes and cacheless refreshes use serial probes. The cache refresh lock covers the full operation. The receipt is eligible for publication after all probes and index checks succeed, with a cancellation checkpoint immediately before publication. Pack open telemetry covers both lanes and the outer vault metadata stage measures elapsed time. Each successful pack probe checks the opened file's size, header, encoding domain and footer using 72 metadata bytes.
+
+### Reproduce
+
+The measurements use the existing generated one-record packs, release builds, Rust 1.100.1, and Linux 7.0.0-44 with four logical CPUs. Set `TMPDIR` to an ext4 scratch directory or a tmpfs directory to select the fixture filesystem. Use separate Cargo target directories for the base and candidate builds. Run the reported unit-test executable directly to measure process RSS separately from Cargo. Cold and warm refer to the application's cache. The OS page cache was left intact.
+
+```sh
+cargo test --release --locked --manifest-path crates/vault-core/Cargo.toml --lib --no-run
+export UV_BENCH_PACKS=8192 UV_BENCH_RECORDS_PER_PACK=1
+/usr/bin/time -f 'peak RSS %M KiB' "$INDEX_TEST_BIN" \
+  --exact catalog::index_scale_two_million --ignored --nocapture
+UV_BENCH_PROBE_DELAY_MS=2 /usr/bin/time -f 'peak RSS %M KiB' "$INDEX_TEST_BIN" \
+  --exact catalog::index_scale_two_million --ignored --nocapture
+```
+
+The first invocation can run on either revision. The second runs on the candidate and executes serial, overlapped, overlapped, and serial warm loads in one process against the same generated repository and populated cache. It inserts a 2 ms wait before each real size/header/footer probe and keeps real file reads and validation. This models independent probe latency. The Windows 51.43 s warm result above is historical. Windows and live SMB timing, server concurrency, and redirector wait behavior still require measurement. Cancellation takes effect between probes and before receipt publication. A filesystem call already in progress can delay the result.
+
+### Measured results
+
+All warm rows opened **8,192** packs, read **589,824 bytes** of pack headers and footers, **510 bytes** of repository index metadata, and **3,055,617 bytes** from the application cache. Refresh payload reads were **0 bytes**. The benchmark scrub separately decoded **65,536 bytes**.
+
+| Linux run | Cold refresh (s) | Warm refresh (s) | Process memory (KiB) |
+|---|---:|---:|---:|
+| ext4, original base | 0.562 | 0.172 | 8,664 peak RSS |
+| ext4, candidate with native serial selection | 0.522 | 0.162 | 9,764 peak RSS including the model below |
+| tmpfs, original base, two runs | 0.307 / 0.284 | 0.154 / 0.127 | 8,616 / 8,608 peak RSS |
+| tmpfs, candidate with native serial selection, two runs | 0.267 / 0.273 | 0.119 / 0.122 | 8,760 / 8,812 peak RSS |
+| ext4 plus modeled delay, serial warm loads | | 17.542 / 17.512 | 10,024 / 10,164 cumulative VmHWM |
+| ext4 plus modeled delay, overlapped warm loads | | 9.256 / 8.981 | 10,148 / 10,164 cumulative VmHWM |
+
+Native binaries generated separate repositories with the same deterministic pack and table inputs. The tmpfs runs alternated base, candidate, candidate, base. Native peak RSS includes fixture generation, refresh and scrub. The model's `/proc/self/status` high-water samples are cumulative within one process, so the final serial sample includes both earlier overlapped loads. The model reduced mean warm elapsed time by about 48%. Native local timings varied across runs and showed no regression in these samples. The native ext4 base row uses the completed run. A repeat hit the initial 45-second whole-fixture timeout before reporting refresh timings.
+
+### Checks
+
+```sh
+cargo test --locked --manifest-path crates/vault-core/Cargo.toml
+cargo test --locked --manifest-path crates/vault-core/Cargo.toml --test indexed --test prototype --test strict
+cargo clippy --locked --manifest-path crates/vault-core/Cargo.toml --all-targets -- -D warnings
+```
+
+The candidate's two new unit regressions and all 13 separately run integration tests passed. Locked Clippy passed with warnings denied. The full unit run reported 13 passed, 14 failed and two ignored. The untouched base reported 11 passed, the same 14 failed and two ignored. The host returns `ENOSYS` for `openat2`, which the Linux working-copy implementation uses. New coverage exercised missing packs, wrong sizes, damaged headers, wrong encoding domains and damaged footers on warm loads, including a stale cached table. Each failing refresh left the prior receipt byte-for-byte intact. The regressions also verified that cancellation stops additional probes and that a successful refresh publishes the newer receipt with matching telemetry.
